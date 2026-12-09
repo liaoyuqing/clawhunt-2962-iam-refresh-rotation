@@ -27,11 +27,13 @@ from .token_logic import (
     capped_expiry,
     clear_refresh_cookie_spec,
     decide_refresh,
+    grace_decision,
     hash_token,
     iso,
     new_refresh_token,
     refresh_cookie_spec,
     sign_access_token,
+    token_ref,
     utcnow,
 )
 
@@ -193,6 +195,7 @@ def _grace_response(
     key: str,
     cached: dict,
     *,
+    token_hash: str,
     ip: str | None,
     user_agent: str | None,
     now: datetime,
@@ -230,7 +233,7 @@ def _grace_response(
         session_id=session_row.id,
         family_id=None,
         event_type="refresh_grace_replay",
-        detail={"token_hash_prefix": key.rsplit(":", 1)[-1][:12]},
+        detail={"token_ref": token_ref(token_hash), "reason": "concurrent_duplicate"},
         ip=ip,
         user_agent=user_agent,
         now=now,
@@ -278,7 +281,7 @@ def _reuse(
         db, org_id=org_id, user_id=user_id, session_id=session_id, family_id=family_id,
         event_type="refresh_reuse_detected",
         detail={
-            "presented_token_hash_prefix": token_hash[:12],
+            "token_ref": token_ref(token_hash),
             "family_id": str(family_id) if family_id else None,
             "reason": reason,
         },
@@ -297,38 +300,60 @@ def _reuse(
     )
 
 
-def _grace_window_open(row: RefreshToken, now: datetime, seconds: float) -> bool:
-    """窗口过期判定：used_at 距 now 超过宽限秒数即重放，不再是并发重复。"""
-    return row.used_at is not None and (now - row.used_at).total_seconds() <= seconds
+def _claim(db: Session, row: RefreshToken, now: datetime, new_id: uuid.UUID) -> bool:
+    """原子抢占轮换权：条件更新只有 used_at 仍为空的那一个请求能成功。
 
-
-def _claim(db: Session, row: RefreshToken, now: datetime) -> bool:
-    """原子抢占轮换权：条件更新只有 used_at 仍为空的那一个请求能成功。"""
+    rowcount=1 是首次轮换，同一语句写入 rotated_to / rotated_at；rowcount=0 说明
+    令牌已被用过，交给三态判定区分「并发重复」与「重放」。
+    """
     claim = db.execute(
         update(RefreshToken)
         .where(RefreshToken.id == row.id, RefreshToken.used_at.is_(None))
-        .values(used_at=now, updated_at=now)
+        .values(used_at=now, rotated_to=new_id, rotated_at=now, updated_at=now)
     )
     return claim.rowcount == 1
+
+
+def _mark_successor_used(db: Session, row: RefreshToken, now: datetime) -> None:
+    """本令牌被使用 → 父令牌的继任者已经用过；父令牌此后只能按重放处理。"""
+    if row.parent_id is None:
+        return
+    db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.id == row.parent_id, RefreshToken.superseded_used_at.is_(None))
+        .values(superseded_used_at=now, updated_at=now)
+    )
 
 
 def _rotation_lost(
     db: Session, store, *, row: RefreshToken, digest: str, key: str,
     ip: str | None, user_agent: str | None, now: datetime,
 ) -> RefreshResult:
-    """抢锁失败：等赢家写宽限缓存，命中就复用同一组令牌；等不到按重放处理。"""
+    """抢锁失败：仅当继任者也未使用且仍在窗口内，才复用赢家那组令牌。"""
     db.rollback()
-    cached = _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
-    if cached and cached.get("refresh_token"):
-        return _grace_response(db, store, key, cached, ip=ip, user_agent=user_agent, now=now)
     fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
     fresh_session = db.get(AuthSession, fresh.session_id) if fresh else None
     source = fresh or row
+    tristate = grace_decision(
+        used_at=source.used_at,
+        rotated_at=source.rotated_at,
+        superseded_used_at=source.superseded_used_at,
+        now=now,
+        grace_seconds=get_settings().refresh_grace_seconds,
+    )
+    if tristate == "duplicate":
+        cached = _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
+        if cached and cached.get("refresh_token"):
+            return _grace_response(
+                db, store, key, cached, token_hash=digest,
+                ip=ip, user_agent=user_agent, now=now,
+            )
+    reason = "replay_after_successor_used" if source.superseded_used_at else "lost_rotation_race"
     return _reuse(
         db, token_hash=digest, org_id=source.org_id, session_id=source.session_id,
         family_id=source.family_id,
         user_id=fresh_session.user_id if fresh_session else None,
-        ip=ip, user_agent=user_agent, now=now, reason="lost_rotation_race",
+        ip=ip, user_agent=user_agent, now=now, reason=reason,
     )
 
 
@@ -347,10 +372,6 @@ def rotate_refresh(
     digest = hash_token(raw_token)
     key = grace_key(settings.redis_key_prefix, digest)
 
-    cached = store.get(key)
-    if cached and cached.get("refresh_token"):
-        return _grace_response(db, store, key, cached, ip=ip, user_agent=user_agent, now=now)
-
     row = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
     if row is None:
         _event(
@@ -360,7 +381,7 @@ def rotate_refresh(
             session_id=None,
             family_id=None,
             event_type="refresh_unknown_token",
-            detail={"presented_token_hash_prefix": digest[:12]},
+            detail={"token_ref": token_ref(digest)},
             ip=ip,
             user_agent=user_agent,
             now=now,
@@ -374,7 +395,14 @@ def rotate_refresh(
 
     session_row = db.get(AuthSession, row.session_id)
     used = row.used_at is not None
-    grace_window_open = _grace_window_open(row, now, settings.refresh_grace_seconds)
+    tristate = grace_decision(
+        used_at=row.used_at,
+        rotated_at=row.rotated_at,
+        superseded_used_at=row.superseded_used_at,
+        now=now,
+        grace_seconds=settings.refresh_grace_seconds,
+    )
+    grace_window_open = tristate == "duplicate"
     state = RefreshState(
         found=True,
         revoked=row.revoked_at is not None,
@@ -401,7 +429,10 @@ def rotate_refresh(
     if outcome == OUTCOME_IN_PROGRESS:
         cached = _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
         if cached and cached.get("refresh_token"):
-            return _grace_response(db, store, key, cached, ip=ip, user_agent=user_agent, now=now)
+            return _grace_response(
+                db, store, key, cached, token_hash=digest,
+                ip=ip, user_agent=user_agent, now=now,
+            )
         return _reuse(
             db,
             token_hash=digest,
@@ -423,7 +454,7 @@ def rotate_refresh(
             session_id=row.session_id,
             family_id=row.family_id,
             event_type="refresh_on_revoked_token",
-            detail={"presented_token_hash_prefix": digest[:12]},
+            detail={"token_ref": token_ref(digest)},
             ip=ip,
             user_agent=user_agent,
             now=now,
@@ -473,7 +504,11 @@ def rotate_refresh(
             ip=ip,
             user_agent=user_agent,
             now=now,
-            reason="replay_after_grace_window",
+            reason=(
+                "replay_after_successor_used"
+                if row.superseded_used_at is not None
+                else "replay_after_grace_window"
+            ),
         )
 
     if outcome == OUTCOME_EXPIRED:
@@ -498,8 +533,9 @@ def rotate_refresh(
 
     # outcome == OUTCOME_ROTATE：正常轮换（并发下由 Redis 锁 + 条件更新保证只轮换一次）
     lock = store.acquire_lock(lock_key(settings.redis_key_prefix, digest), LOCK_TTL_MS)
+    new_id = uuid.uuid4()
     try:
-        if not _claim(db, row, now):
+        if not _claim(db, row, now, new_id):
             return _rotation_lost(
                 db,
                 store,
@@ -510,6 +546,7 @@ def rotate_refresh(
                 user_agent=user_agent,
                 now=now,
             )
+        _mark_successor_used(db, row, now)
 
         if session_row is None:  # 会话在判定后被删掉：按已吊销处理
             db.rollback()
@@ -525,7 +562,7 @@ def rotate_refresh(
             settings.session_absolute_ttl_seconds,
         )
         new_row = RefreshToken(
-            id=uuid.uuid4(),
+            id=new_id,
             org_id=row.org_id,
             session_id=row.session_id,
             token_hash=hash_token(new_raw),

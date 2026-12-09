@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""AC2 离线复现：8 个线程同时提交同一刷新令牌，只允许得到一组新令牌。
+
+只用标准库（sqlite3 + threading + secrets），不连 PostgreSQL / Redis，也不导入
+任何 Web 框架：app.token_logic 本身零第三方依赖，判定函数与线上实现是同一份。
+内存宽限库等价于线上 IAM_GRACE_BACKEND=memory 的单实例部署。
+
+末行固定输出：RESULT: PASS concurrent=8 distinct_pairs=1 replay=401
+"""
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.token_logic import grace_decision, hash_token  # noqa: E402  (stdlib-only)
+
+GRACE_SECONDS = 10.0
+REFRESH_TTL = timedelta(days=14)
+CONCURRENCY = 8
+CACHE_WAIT_SECONDS = 5.0
+
+SCHEMA = """
+create table auth_sessions (
+    id text primary key,
+    revoked_at text,
+    revoke_reason text
+);
+create table refresh_tokens (
+    id text primary key,
+    session_id text not null,
+    token_hash text not null unique,
+    family_id text not null,
+    parent_id text,
+    issued_at text not null,
+    expires_at text not null,
+    used_at text,
+    rotated_at text,
+    rotated_to text,
+    superseded_used_at text,
+    revoked_at text
+);
+create table auth_events (
+    id integer primary key autoincrement,
+    event_type text not null,
+    session_id text,
+    family_id text,
+    detail text not null
+);
+"""
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(value: datetime) -> str:
+    return value.isoformat()
+
+
+def parse(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
+
+
+def new_refresh_token() -> str:
+    return secrets.token_urlsafe(32)  # 256 位随机串，不是 JWT
+
+
+def connect(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("pragma journal_mode=wal")
+    conn.execute("pragma busy_timeout=30000")
+    return conn
+
+
+class MemoryGraceStore:
+    """10 秒结果暂存：赢家写，输家等；过期即视为没有记录。"""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._data: dict[str, tuple[float, dict]] = {}
+
+    def put(self, key: str, payload: dict, ttl: float) -> None:
+        with self._cond:
+            self._data[key] = (time.monotonic() + ttl, payload)
+            self._cond.notify_all()
+
+    def wait(self, key: str, timeout: float) -> dict | None:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                item = self._data.get(key)
+                if item and item[0] >= time.monotonic():
+                    return item[1]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(min(remaining, 0.05))
+
+
+def bootstrap(path: str) -> dict:
+    conn = connect(path)
+    conn.executescript(SCHEMA)
+    now = utcnow()
+    session_id, family_id, token_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    raw = new_refresh_token()
+    conn.execute("insert into auth_sessions(id) values (?)", (session_id,))
+    conn.execute(
+        "insert into refresh_tokens(id, session_id, token_hash, family_id, issued_at, expires_at)"
+        " values (?, ?, ?, ?, ?, ?)",
+        (token_id, session_id, hash_token(raw), family_id, iso(now), iso(now + REFRESH_TTL)),
+    )
+    conn.close()
+    return {"session_id": session_id, "family_id": family_id, "raw": raw}
+
+
+def _reject(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime, reason: str) -> dict:
+    conn.execute(
+        "update refresh_tokens set revoked_at = coalesce(revoked_at, ?) where family_id = ?",
+        (iso(now), row["family_id"]),
+    )
+    conn.execute(
+        "update auth_sessions set revoked_at = coalesce(revoked_at, ?), revoke_reason = ?"
+        " where id = ?",
+        (iso(now), "refresh_reuse_detected", row["session_id"]),
+    )
+    conn.execute(
+        "insert into auth_events(event_type, session_id, family_id, detail) values (?, ?, ?, ?)",
+        (
+            "refresh_reuse_detected",
+            row["session_id"],
+            row["family_id"],
+            json.dumps({"token_ref": "hash8:" + row["token_hash"][:8], "reason": reason}),
+        ),
+    )
+    return {
+        "status": 401,
+        "error": "refresh_reuse_detected",
+        "family_revoked": True,
+        "refresh_token": None,
+        "access_token": None,
+    }
+
+
+def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
+    """一次刷新：条件 UPDATE 抢占 → 输家读三态 → 重放吊销全家。"""
+    digest = hash_token(raw)
+    key = "iam2962:grace:" + digest
+    now = utcnow()
+    row = conn.execute(
+        "select * from refresh_tokens where token_hash = ?", (digest,)
+    ).fetchone()
+    if row is None:
+        return {"status": 401, "error": "invalid_refresh_token", "refresh_token": None,
+                "access_token": None}
+
+    state = grace_decision(
+        used_at=parse(row["used_at"]),
+        rotated_at=parse(row["rotated_at"]),
+        superseded_used_at=parse(row["superseded_used_at"]),
+        now=now,
+        grace_seconds=GRACE_SECONDS,
+    )
+    if state == "fresh":
+        new_id, new_raw = str(uuid.uuid4()), new_refresh_token()
+        claimed = conn.execute(
+            "update refresh_tokens set used_at = ?, rotated_at = ?, rotated_to = ?"
+            " where id = ? and used_at is null",
+            (iso(now), iso(now), new_id, row["id"]),
+        ).rowcount
+        if claimed == 1:
+            conn.execute(
+                "insert into refresh_tokens(id, session_id, token_hash, family_id, parent_id,"
+                " issued_at, expires_at) values (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    new_id,
+                    row["session_id"],
+                    hash_token(new_raw),
+                    row["family_id"],
+                    row["id"],
+                    iso(now),
+                    iso(now + REFRESH_TTL),
+                ),
+            )
+            if row["parent_id"]:  # 继任者开始使用：父令牌从此不再宽限
+                conn.execute(
+                    "update refresh_tokens set superseded_used_at = ?"
+                    " where id = ? and superseded_used_at is null",
+                    (iso(now), row["parent_id"]),
+                )
+            payload = {
+                "status": 200,
+                "access_token": "at_" + secrets.token_urlsafe(24),
+                "refresh_token": new_raw,
+                "session_id": row["session_id"],
+            }
+            store.put(key, payload, GRACE_SECONDS)
+            return payload
+        row = conn.execute(
+            "select * from refresh_tokens where token_hash = ?", (digest,)
+        ).fetchone()
+        state = grace_decision(
+            used_at=parse(row["used_at"]),
+            rotated_at=parse(row["rotated_at"]),
+            superseded_used_at=parse(row["superseded_used_at"]),
+            now=utcnow(),
+            grace_seconds=GRACE_SECONDS,
+        )
+
+    if state == "duplicate":
+        cached = store.wait(key, CACHE_WAIT_SECONDS)
+        if cached is not None:
+            return cached
+        return _reject(conn, row, utcnow(), "duplicate_without_cached_result")
+
+    reason = "replay_after_successor_used" if row["superseded_used_at"] else "replay_after_grace_window"
+    return _reject(conn, row, utcnow(), reason)
+
+
+def _check_concurrent(path: str, seed: dict) -> list[dict]:
+    store = MemoryGraceStore()
+    barrier = threading.Barrier(CONCURRENCY)
+    results: list[dict | None] = [None] * CONCURRENCY
+
+    def worker(index: int) -> None:
+        conn = connect(path)
+        try:
+            barrier.wait(timeout=15)
+            results[index] = rotate(conn, store, seed["raw"])
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(CONCURRENCY)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    return [r for r in results if r is not None]
+
+
+def main() -> int:
+    failures: list[str] = []
+
+    def check(name: str, condition: bool) -> None:
+        print(("[PASS] " if condition else "[FAIL] ") + name)
+        if not condition:
+            failures.append(name)
+
+    with tempfile.TemporaryDirectory(prefix="ac2-offline-") as tmp:
+        path = str(Path(tmp) / "ac2.sqlite3")
+        seed = bootstrap(path)
+        responses = _check_concurrent(path, seed)
+        ok_count = sum(1 for r in responses if r["status"] == 200)
+        check(f"concurrent requests returned 200: {ok_count}/{CONCURRENCY}",
+              len(responses) == CONCURRENCY and all(r["status"] == 200 for r in responses))
+        pairs = {(r["access_token"], r["refresh_token"]) for r in responses}
+        check(f"distinct token pairs across {CONCURRENCY} responses: {len(pairs)}", len(pairs) == 1)
+
+        conn = connect(path)
+        old = conn.execute(
+            "select * from refresh_tokens where token_hash = ?", (hash_token(seed["raw"]),)
+        ).fetchone()
+        children = conn.execute(
+            "select * from refresh_tokens where parent_id = ?", (old["id"],)
+        ).fetchall()
+        check(f"persisted successors: {len(children)} (expected 1)", len(children) == 1)
+        check("concurrent duplicate did not revoke the family",
+              conn.execute("select count(*) from refresh_tokens where revoked_at is not null").fetchone()[0] == 0)
+
+        successor = children[0]
+        new_raw = next(r["refresh_token"] for r in responses if r["refresh_token"])
+        assert hash_token(new_raw) == successor["token_hash"], "返回的令牌必须就是入库那枚"
+
+        store = MemoryGraceStore()
+        rotated_again = rotate(conn, store, new_raw)
+        successor_status = rotated_again["status"]
+        check(f"successor first use: {successor_status} (expected 200)",
+              rotated_again["status"] == 200)
+        earlier = conn.execute(
+            "select * from refresh_tokens where id = ?", (old["id"],)
+        ).fetchone()
+        check("parent superseded_used_at filled after successor use",
+              earlier["superseded_used_at"] is not None)
+
+        replay = rotate(conn, store, seed["raw"])
+        replay_line = f'replay after successor use: {replay["status"]} {replay.get("error")}'
+        check(replay_line,
+              replay["status"] == 401 and replay["error"] == "refresh_reuse_detected")
+        revoked = conn.execute(
+            "select count(*) from refresh_tokens where revoked_at is not null"
+        ).fetchone()[0]
+        total = conn.execute("select count(*) from refresh_tokens").fetchone()[0]
+        check(f"family revoked: {revoked}/{total}", revoked == total)
+        session_revoked = conn.execute(
+            "select revoke_reason from auth_sessions where id = ?", (seed["session_id"],)
+        ).fetchone()["revoke_reason"]
+        check(f"session revoked: {session_revoked}", session_revoked == "refresh_reuse_detected")
+
+        raw_seen = conn.execute(
+            "select count(*) from auth_events where detail like ?", ("%" + seed["raw"] + "%",)
+        ).fetchone()[0]
+        check(f"token plaintext in auth_events: {raw_seen} (expected 0)", raw_seen == 0)
+        conn.close()
+
+    if failures:
+        print(f"RESULT: FAIL failed={len(failures)}")
+        return 1
+    print(f"RESULT: PASS concurrent={CONCURRENCY} distinct_pairs=1 replay=401")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

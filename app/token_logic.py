@@ -55,6 +55,33 @@ def token_entropy_bytes(token: str) -> int:
     return len(base64.urlsafe_b64decode(token + padding))
 
 
+def token_ref(token_hash: str) -> str:
+    """审计事件里引用令牌的唯一方式：只暴露摘要前 8 位，永不出现原文。"""
+    return "hash8:" + token_hash[:8]
+
+
+def grace_decision(
+    *,
+    used_at: datetime | None,
+    rotated_at: datetime | None,
+    superseded_used_at: datetime | None,
+    now: datetime,
+    grace_seconds: float,
+) -> str:
+    """三态判定：fresh（从未使用）/ duplicate（并发的重复提交）/ replay（重放）。
+
+    duplicate 必须同时满足：本令牌已轮换、继任令牌从未被使用、距轮换不超过宽限秒数。
+    继任令牌一旦被使用，旧令牌的任何提交都是重放，与是否还在 10 秒内无关。
+    """
+    if used_at is None:
+        return "fresh"
+    if rotated_at is None or superseded_used_at is not None:
+        return "replay"
+    if (now - rotated_at).total_seconds() <= grace_seconds:
+        return "duplicate"
+    return "replay"
+
+
 def sliding_expiry(now: datetime, ttl_seconds: int) -> datetime:
     """14 天滑动续期：每次成功轮换都把刷新令牌的过期时间往后推。"""
     return now + timedelta(seconds=ttl_seconds)

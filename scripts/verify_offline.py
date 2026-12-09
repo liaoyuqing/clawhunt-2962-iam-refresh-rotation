@@ -31,11 +31,13 @@ from app.token_logic import (  # noqa: E402
     clear_refresh_cookie_spec,
     cookie_flags,
     decide_refresh,
+    grace_decision,
     hash_token,
     new_refresh_token,
     refresh_cookie_spec,
     sign_access_token,
     token_entropy_bytes,
+    token_ref,
     verify_access_token,
 )
 
@@ -144,6 +146,49 @@ def main() -> int:
     check("cookie Max-Age is 14 days", flags["max_age"] == str(14 * 24 * 3600))
     insecure = cookie_flags("iam_refresh=v; Path=/")
     check("insecure cookie is detected as missing flags", not (insecure["httponly"] or insecure["secure"] or insecure["samesite"]))
+
+    # 7) 审计引用只暴露摘要前 8 位；三态宽限判定（并发重复 vs 重放）
+    digest = hash_token(token)
+    ref = token_ref(digest)
+    check("token_ref is hash8 prefix", ref == "hash8:" + digest[:8])
+    check("token_ref never carries the full digest", digest not in ref and len(ref) == 14)
+    check(
+        "unused token -> fresh",
+        grace_decision(used_at=None, rotated_at=None, superseded_used_at=None,
+                       now=now, grace_seconds=10) == "fresh",
+    )
+    check(
+        "used token, successor unused, 3s ago -> duplicate",
+        grace_decision(used_at=now - timedelta(seconds=3), rotated_at=now - timedelta(seconds=3),
+                       superseded_used_at=None, now=now, grace_seconds=10) == "duplicate",
+    )
+    check(
+        "used token, successor unused, exactly 10s -> duplicate",
+        grace_decision(used_at=now - timedelta(seconds=10), rotated_at=now - timedelta(seconds=10),
+                       superseded_used_at=None, now=now, grace_seconds=10) == "duplicate",
+    )
+    check(
+        "used token, successor unused, 10.5s ago -> replay",
+        grace_decision(used_at=now - timedelta(seconds=10.5), rotated_at=now - timedelta(seconds=10.5),
+                       superseded_used_at=None, now=now, grace_seconds=10) == "replay",
+    )
+    check(
+        "used token without rotation timestamp -> replay",
+        grace_decision(used_at=now, rotated_at=None, superseded_used_at=None,
+                       now=now, grace_seconds=10) == "replay",
+    )
+    check(
+        "successor already used, 1s ago -> replay (grace does not apply)",
+        grace_decision(used_at=now - timedelta(seconds=1), rotated_at=now - timedelta(seconds=1),
+                       superseded_used_at=now - timedelta(seconds=0.5),
+                       now=now, grace_seconds=10) == "replay",
+    )
+    check(
+        "successor already used long ago -> replay",
+        grace_decision(used_at=now - timedelta(days=2), rotated_at=now - timedelta(days=2),
+                       superseded_used_at=now - timedelta(days=2),
+                       now=now, grace_seconds=10) == "replay",
+    )
 
     failures = [name for name, ok in CHECKS if not ok]
     for index, (name, ok) in enumerate(CHECKS, start=1):

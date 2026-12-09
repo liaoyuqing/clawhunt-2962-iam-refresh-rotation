@@ -106,6 +106,17 @@ class RefreshToken(Base):
     parent_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("refresh_tokens.id", ondelete="SET NULL"), nullable=True
     )
+    rotated_to: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(
+            "refresh_tokens.id",
+            ondelete="SET NULL",
+            deferrable=True,
+            initially="DEFERRED",
+        ),
+        nullable=True,
+    )
+    rotated_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    superseded_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     issued_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )

@@ -83,6 +83,35 @@ def test_ac2_concurrent_double_submit_does_not_revoke_session(client, db):
     assert third.status_code == 200, third.text
 
 
+def test_ac2_grace_covers_only_unfinished_rotations(client, db):
+    """三态：继任者未用→重复提交得同组令牌；继任者一用→旧令牌立即算重放。"""
+    issued = login(client)
+    raw = issued.refresh_token
+
+    first = refresh(client, raw)
+    assert first.status_code == 200, first.text
+    successor = cookie_value(first)
+
+    duplicate = refresh(client, raw)  # 继任者尚未使用：并发重复
+    assert duplicate.status_code == 200, duplicate.text
+    assert duplicate.json()["access_token"] == first.json()["access_token"]
+    assert cookie_value(duplicate) == successor
+
+    used = refresh(client, successor)  # 继任者被使用：这一瞬间之后旧令牌不能再宽限
+    assert used.status_code == 200, used.text
+    latest = cookie_value(used)
+
+    replay = refresh(client, raw)
+    assert replay.status_code == 401, replay.text
+    assert replay.json()["error"] == "refresh_reuse_detected"
+    assert replay.json()["family_revoked"] is True
+    assert not [
+        h for h in replay.headers.get_list("set-cookie") if h.startswith("iam_refresh=")
+    ], "重放响应不得再发新 Cookie"
+
+    assert refresh(client, latest).status_code == 401
+
+
 def test_ac2_grace_window_expiry_turns_duplicate_into_replay(client, db, monkeypatch):
     """宽限不是无限幂等：窗口过期后同一令牌再提交 → 401 + family 全吊销。"""
     monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "0.2")

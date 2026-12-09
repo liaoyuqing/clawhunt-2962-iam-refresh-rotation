@@ -93,8 +93,52 @@ def test_ac1_duplicate_within_grace_window_returns_same_tokens(client, db):
     rows = _family_rows(db, family_id)
     assert len(rows) == 2, "宽限期内重复请求只能产生一枚新令牌"
     assert rows[0].used_at is not None
+    assert rows[0].rotated_at is not None, "抢占成功必须记下 rotated_at"
+    assert rows[0].rotated_to == rows[1].id, "rotated_to 必须指向继任令牌"
+    assert rows[0].superseded_used_at is None, "继任令牌尚未使用，才允许并发宽限"
     assert rows[0].revoked_at is None and rows[1].revoked_at is None
 
     db.rollback()
     session_row = db.get(AuthSession, issued.session_id)
     assert session_row.revoked_at is None
+
+
+def test_ac1_replay_after_successor_used_is_rejected_within_grace_window(client, db):
+    """继任令牌一旦被使用，旧令牌的提交立刻算重放——哪怕仍在 10 秒宽限内。"""
+    issued = login(client)
+    first = refresh(client, issued.refresh_token)
+    assert first.status_code == 200, first.text
+    successor = cookie_value(first)
+
+    second = refresh(client, successor)
+    assert second.status_code == 200, second.text
+    latest = cookie_value(second)
+    assert latest not in {issued.refresh_token, successor}
+
+    db.rollback()
+    old = db.scalar(
+        select(RefreshToken).where(
+            RefreshToken.token_hash == hash_token(issued.refresh_token)
+        )
+    )
+    assert old is not None
+    assert old.rotated_at is not None
+    assert old.superseded_used_at is not None, "继任令牌被使用后必须回填 superseded_used_at"
+
+    replay = refresh(client, issued.refresh_token)  # 与第二次刷新几乎同时，远小于 10 秒
+    assert replay.status_code == 401, replay.text
+    body = replay.json()
+    assert body["error"] == "refresh_reuse_detected"
+    assert body["family_revoked"] is True
+    assert issued.refresh_token not in replay.text, "401 响应体不得回显提交的令牌原文"
+
+    db.rollback()
+    family = _family_rows(db, old.family_id)
+    assert len(family) == 3
+    assert all(row.revoked_at is not None for row in family)
+    session_row = db.get(AuthSession, issued.session_id)
+    assert session_row.revoked_at is not None
+    assert session_row.revoke_reason == "refresh_reuse_detected"
+
+    sibling = refresh(client, latest)
+    assert sibling.status_code == 401, sibling.text
