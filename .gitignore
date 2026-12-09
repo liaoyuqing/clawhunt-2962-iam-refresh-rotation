@@ -9,3 +9,6 @@ __pycache__/
 *.log
 !evidence/*.txt
 .coverage
+*.db
+*.db-wal
+*.db-shm

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
+
+import pytest
 
 from sqlalchemy import func, select, text
 
@@ -10,6 +13,10 @@ from app.token_logic import REFRESH_TOKEN_LENGTH, hash_token, token_entropy_byte
 from tests.support import cookie_value, login, refresh
 
 
+@pytest.mark.skipif(
+    not os.environ.get("IAM_TEST_DATABASE_URL"),
+    reason="requires PostgreSQL: the detail::text cast is PG-only syntax",
+)
 def test_ac3_database_stores_only_token_hash(client, db):
     """登录与轮换之后，把每张表的每一列都串成文本，原文串一次都不许出现。"""
     issued = login(client)

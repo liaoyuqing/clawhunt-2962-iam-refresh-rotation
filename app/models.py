@@ -5,12 +5,14 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    JSON,
     CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
     String,
     Text,
+    TypeDecorator,
     Uuid,
     func,
     text,
@@ -23,6 +25,27 @@ from .db import Base
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class UTCDateTime(TypeDecorator):
+    """TIMESTAMPTZ 的跨方言版本：SQLite 不保存时区，读出时一律补回 UTC。
+
+    PostgreSQL 上就是 TIMESTAMP WITH TIME ZONE，与迁移里的列定义一致；
+    补 UTC 只影响 SQLite 兜底路径，避免 naive 与 aware 相减的跨库差异。
+    """
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
 
 
 class AuthSession(Base):
@@ -38,22 +61,25 @@ class AuthSession(Base):
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(400), nullable=True)
     amr: Mapped[list[str]] = mapped_column(
-        ARRAY(String(32)), nullable=False, server_default=text("'{}'"), default=list
+        JSON().with_variant(ARRAY(String(32)), "postgresql"),
+        nullable=False,
+        server_default=text("'{}'"),
+        default=list,
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), default=_utcnow
+        UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )
     last_seen_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), default=_utcnow
+        UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     revoke_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), default=_utcnow
+        UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )
-    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
     tokens: Mapped[list["RefreshToken"]] = relationship(
         back_populates="session", cascade="all, delete-orphan", passive_deletes=True
@@ -81,16 +107,16 @@ class RefreshToken(Base):
         ForeignKey("refresh_tokens.id", ondelete="SET NULL"), nullable=True
     )
     issued_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), default=_utcnow
+        UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), default=_utcnow
+        UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), default=_utcnow
+        UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )
 
     session: Mapped[AuthSession] = relationship(back_populates="tokens")
@@ -114,14 +140,19 @@ class AuthEvent(Base):
     session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     family_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
-    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'"), default=dict)
+    detail: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+        server_default=text("'{}'"),
+        default=dict,
+    )
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(400), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), default=_utcnow
+        UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), default=_utcnow
+        UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )
 
     __table_args__ = (

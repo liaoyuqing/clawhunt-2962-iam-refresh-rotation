@@ -1,7 +1,10 @@
 """AC2：10 秒内同一刷新令牌的两个并发请求拿到相同的新令牌。"""
 from __future__ import annotations
 
+import os
 import threading
+
+import pytest
 
 from sqlalchemy import select
 
@@ -10,6 +13,10 @@ from app.token_logic import hash_token
 from tests.support import cookie_value, login
 
 
+@pytest.mark.skipif(
+    not os.environ.get("IAM_TEST_DATABASE_URL"),
+    reason="requires PostgreSQL: cross-connection row locking",
+)
 def test_ac2_two_concurrent_refresh_requests_get_identical_tokens(client, db):
     """两个线程用同一条刷新令牌同时打接口：都 200，且新访问令牌/新刷新令牌字面相同。"""
     issued = login(client)

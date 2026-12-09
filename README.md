@@ -16,7 +16,8 @@
 ```
 app/
   config.py        运行时配置（全部来自环境变量，无默认密钥）
-  db.py            Engine / Session 工厂（lazy，测试可重置）
+  db.py            Engine / Session 工厂（lazy；SQLite 兜底时补 tz 与 WAL）
+  lite.py          SQLite 兜底建表（去掉 PG 专有 CHECK，供裸跑测试/演示）
   models.py        auth_sessions / refresh_tokens / auth_events 三张表
   token_logic.py   纯逻辑：令牌生成、SHA-256、重放判定、滑动续期、Cookie 组装（只用标准库）
   grace.py         10 秒宽限缓存：Redis 实现 + 进程内实现
@@ -24,7 +25,8 @@ app/
   routes.py        /api/iam/auth/* 路由
 alembic/versions/0001_auth_sessions_refresh_tokens.py   建表迁移（含索引与约束）
 scripts/verify_offline.py   纯标准库离线自检（不连库）
-scripts/demo_flow.py        连库的端到端演示
+scripts/demo_flow.py        端到端演示（无环境变量时自动用临时 SQLite）
+scripts/check_body_snippets.py  校验交付正文代码块是否为仓库连续行原文
 tests/                      pytest，按 AC 编号组织
 ```
 
@@ -122,11 +124,14 @@ uvicorn app.main:app --port 8000
 # 5) 离线自检（不连库，纯标准库，31 项）
 python scripts/verify_offline.py
 
-# 6) 测试（需要一个可建 schema 的 PG16 测试库与 Redis）
-#    IAM_TEST_DATABASE_URL 指向测试库；每个测试进程自建独立 schema，结束后 DROP
-pytest -q
+# 6) 测试：两种跑法
+#    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
+python -m pytest -q                    # 期望 12 passed, 2 skipped，EXIT 0
+#    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 14 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
+#    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK
 python scripts/demo_flow.py
 ```
 
@@ -148,4 +153,5 @@ python scripts/demo_flow.py
 - 未配置 Redis 时宽限退化为单进程内存实现：多副本部署必须配 Redis，否则跨副本并发会各轮换一次（条件更新仍保证不双发，但第二个副本会返回 401 而不是同一组令牌）；
 - 刷新接口未做 IP/设备风控与速率限制，属于网关层职责；
 - 访问令牌校验为无状态签名校验，不查会话吊销表；会话被吊销后访问令牌最多再活 15 分钟，如需即时失效需在网关加 `sid` 黑名单；
+- 裸跑（SQLite）会跳过 2 条依赖 PostgreSQL 的用例：跨连接行锁、`detail::text` 转换；
 - 小程序登录、第三方 OAuth、密码重置不在本单范围。
