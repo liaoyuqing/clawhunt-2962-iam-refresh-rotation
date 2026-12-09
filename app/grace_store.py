@@ -54,7 +54,7 @@ class RedisGraceStore:
         import redis  # 延迟导入：离线逻辑与 verify_offline 不需要 redis 包
 
         self._client = redis.Redis.from_url(
-            url, decode_responses=True, socket_timeout=5, socket_connect_timeout=5
+            url, decode_responses=True, socket_timeout=15, socket_connect_timeout=15
         )
 
     def ping(self, attempts: int = 3) -> bool:
