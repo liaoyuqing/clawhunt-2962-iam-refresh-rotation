@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 
 import pytest
 
 from sqlalchemy import select
 
+from app.config import reset_settings_cache
+from app.grace import get_grace_store, reset_grace_store
 from app.models import RefreshToken
 from app.token_logic import hash_token
-from tests.support import cookie_value, login
+from tests.support import cookie_value, login, refresh
 
 
 @pytest.mark.skipif(
@@ -78,3 +81,75 @@ def test_ac2_concurrent_double_submit_does_not_revoke_session(client, db):
         "/api/iam/auth/refresh", cookies={"iam_refresh": carried}
     )
     assert third.status_code == 200, third.text
+
+
+def test_ac2_grace_window_expiry_turns_duplicate_into_replay(client, db, monkeypatch):
+    """宽限不是无限幂等：窗口过期后同一令牌再提交 → 401 + family 全吊销。"""
+    monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "0.2")
+    reset_settings_cache()
+    try:
+        issued = login(client)
+        first = refresh(client, issued.refresh_token)
+        assert first.status_code == 200, first.text
+        rotated = cookie_value(first)
+
+        time.sleep(0.4)  # 超过 0.2 秒宽限窗口
+
+        replay = refresh(client, issued.refresh_token)
+        assert replay.status_code == 401, replay.text
+        body = replay.json()
+        assert body["error"] == "refresh_reuse_detected"
+        assert body["family_revoked"] is True
+
+        sibling = refresh(client, rotated)
+        assert sibling.status_code == 401, sibling.text
+    finally:
+        monkeypatch.undo()
+        reset_settings_cache()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("IAM_TEST_DATABASE_URL"),
+    reason="requires PostgreSQL: cross-connection row locking",
+)
+def test_ac2_memory_backend_single_instance_returns_identical_tokens(
+    client, db, monkeypatch
+):
+    """显式 IAM_GRACE_BACKEND=memory（单实例）时，双线程并发仍拿到同一组令牌。"""
+    monkeypatch.setenv("IAM_GRACE_BACKEND", "memory")
+    reset_settings_cache()
+    reset_grace_store()
+    try:
+        assert get_grace_store().backend == "memory"
+        issued = login(client)
+
+        barrier = threading.Barrier(2)
+        results: list = []
+
+        def worker() -> None:
+            from fastapi.testclient import TestClient
+
+            from app.main import app
+
+            with TestClient(app) as thread_client:
+                barrier.wait(timeout=15)
+                results.append(
+                    thread_client.post(
+                        "/api/iam/auth/refresh",
+                        cookies={"iam_refresh": issued.refresh_token},
+                    )
+                )
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert len(results) == 2
+        assert [r.status_code for r in results] == [200, 200], [r.text for r in results]
+        assert len({r.json()["access_token"] for r in results}) == 1
+        assert len({cookie_value(r) for r in results}) == 1
+    finally:
+        monkeypatch.undo()
+        reset_settings_cache()
+        reset_grace_store()

@@ -156,20 +156,26 @@ def verify_access_token(token: str, secret: str, *, now: float | None = None) ->
     return claims
 
 
-def build_refresh_cookie(value: str, max_age_seconds: int) -> str:
+@dataclass(frozen=True)
+class CookieSpec:
+    """Set-Cookie 的纯数据描述：本模块零第三方依赖，路由层再转成 Response.set_cookie。"""
+
+    name: str
+    value: str
+    max_age: int
+    path: str
+    secure: bool = True
+    httponly: bool = True
+    samesite: str = "Strict"
+
+
+def refresh_cookie_spec(value: str, max_age_seconds: int) -> CookieSpec:
     """刷新令牌 Cookie：HttpOnly + Secure + SameSite=Strict + Path=/api/iam/auth。"""
-    return "; ".join([
-        f"{COOKIE_NAME}={value}",
-        f"Path={COOKIE_PATH}",
-        f"Max-Age={int(max_age_seconds)}",
-        "HttpOnly",
-        "Secure",
-        "SameSite=Strict",
-    ])
+    return CookieSpec(COOKIE_NAME, value, int(max_age_seconds), COOKIE_PATH)
 
 
-def clear_refresh_cookie() -> str:
-    return build_refresh_cookie("", 0)
+def clear_refresh_cookie_spec() -> CookieSpec:
+    return refresh_cookie_spec("", 0)
 
 
 def cookie_flags(set_cookie_header: str) -> dict:

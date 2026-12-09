@@ -21,14 +21,16 @@ from .token_logic import (
     OUTCOME_ROTATE,
     OUTCOME_SESSION_EXPIRED,
     OUTCOME_SESSION_REVOKED,
+    CookieSpec,
     RefreshState,
     absolute_session_expiry,
-    build_refresh_cookie, clear_refresh_cookie,
     capped_expiry,
+    clear_refresh_cookie_spec,
     decide_refresh,
     hash_token,
     iso,
     new_refresh_token,
+    refresh_cookie_spec,
     sign_access_token,
     utcnow,
 )
@@ -255,17 +257,9 @@ def _wait_for_grace(store, key: str, timeout_seconds: float) -> dict | None:
 
 
 def _reuse(
-    db: Session,
-    *,
-    token_hash: str,
-    org_id: uuid.UUID | None,
-    session_id: uuid.UUID | None,
-    family_id: uuid.UUID | None,
-    user_id: uuid.UUID | None,
-    ip: str | None,
-    user_agent: str | None,
-    now: datetime,
-    reason: str,
+    db: Session, *, token_hash: str, org_id: uuid.UUID | None, session_id: uuid.UUID | None,
+    family_id: uuid.UUID | None, user_id: uuid.UUID | None, ip: str | None,
+    user_agent: str | None, now: datetime, reason: str,
 ) -> RefreshResult:
     """重放：吊销整个 family 与对应会话，写 auth_events，返回 401。"""
     if family_id is not None:
@@ -281,20 +275,14 @@ def _reuse(
             session_row.revoke_reason = "refresh_reuse_detected"
             session_row.updated_at = now
     _event(
-        db,
-        org_id=org_id,
-        user_id=user_id,
-        session_id=session_id,
-        family_id=family_id,
+        db, org_id=org_id, user_id=user_id, session_id=session_id, family_id=family_id,
         event_type="refresh_reuse_detected",
         detail={
             "presented_token_hash_prefix": token_hash[:12],
             "family_id": str(family_id) if family_id else None,
             "reason": reason,
         },
-        ip=ip,
-        user_agent=user_agent,
-        now=now,
+        ip=ip, user_agent=user_agent, now=now,
     )
     db.commit()
     return RefreshResult(
@@ -306,6 +294,41 @@ def _reuse(
         },
         reuse_detected=True,
         events=["refresh_reuse_detected"],
+    )
+
+
+def _grace_window_open(row: RefreshToken, now: datetime, seconds: float) -> bool:
+    """窗口过期判定：used_at 距 now 超过宽限秒数即重放，不再是并发重复。"""
+    return row.used_at is not None and (now - row.used_at).total_seconds() <= seconds
+
+
+def _claim(db: Session, row: RefreshToken, now: datetime) -> bool:
+    """原子抢占轮换权：条件更新只有 used_at 仍为空的那一个请求能成功。"""
+    claim = db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.id == row.id, RefreshToken.used_at.is_(None))
+        .values(used_at=now, updated_at=now)
+    )
+    return claim.rowcount == 1
+
+
+def _rotation_lost(
+    db: Session, store, *, row: RefreshToken, digest: str, key: str,
+    ip: str | None, user_agent: str | None, now: datetime,
+) -> RefreshResult:
+    """抢锁失败：等赢家写宽限缓存，命中就复用同一组令牌；等不到按重放处理。"""
+    db.rollback()
+    cached = _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
+    if cached and cached.get("refresh_token"):
+        return _grace_response(db, store, key, cached, ip=ip, user_agent=user_agent, now=now)
+    fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
+    fresh_session = db.get(AuthSession, fresh.session_id) if fresh else None
+    source = fresh or row
+    return _reuse(
+        db, token_hash=digest, org_id=source.org_id, session_id=source.session_id,
+        family_id=source.family_id,
+        user_id=fresh_session.user_id if fresh_session else None,
+        ip=ip, user_agent=user_agent, now=now, reason="lost_rotation_race",
     )
 
 
@@ -351,11 +374,7 @@ def rotate_refresh(
 
     session_row = db.get(AuthSession, row.session_id)
     used = row.used_at is not None
-    grace_window_open = bool(
-        used
-        and row.used_at is not None
-        and (now - row.used_at).total_seconds() <= settings.refresh_grace_seconds
-    )
+    grace_window_open = _grace_window_open(row, now, settings.refresh_grace_seconds)
     state = RefreshState(
         found=True,
         revoked=row.revoked_at is not None,
@@ -480,29 +499,16 @@ def rotate_refresh(
     # outcome == OUTCOME_ROTATE：正常轮换（并发下由 Redis 锁 + 条件更新保证只轮换一次）
     lock = store.acquire_lock(lock_key(settings.redis_key_prefix, digest), LOCK_TTL_MS)
     try:
-        claim = db.execute(
-            update(RefreshToken)
-            .where(RefreshToken.id == row.id, RefreshToken.used_at.is_(None))
-            .values(used_at=now, updated_at=now)
-        )
-        if claim.rowcount == 0:
-            db.rollback()
-            cached = _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
-            if cached and cached.get("refresh_token"):
-                return _grace_response(db, store, key, cached, ip=ip, user_agent=user_agent, now=now)
-            fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
-            fresh_session = db.get(AuthSession, fresh.session_id) if fresh else None
-            return _reuse(
+        if not _claim(db, row, now):
+            return _rotation_lost(
                 db,
-                token_hash=digest,
-                org_id=fresh.org_id if fresh else None,
-                session_id=fresh.session_id if fresh else None,
-                family_id=fresh.family_id if fresh else None,
-                user_id=fresh_session.user_id if fresh_session else None,
+                store,
+                row=row,
+                digest=digest,
+                key=key,
                 ip=ip,
                 user_agent=user_agent,
                 now=now,
-                reason="lost_rotation_race",
             )
 
         if session_row is None:  # 会话在判定后被删掉：按已吊销处理
@@ -620,9 +626,9 @@ def revoke_session(
     return True
 
 
-def cookie_for(tokens: IssuedTokens) -> str:
-    return build_refresh_cookie(tokens.refresh_token, get_settings().refresh_token_ttl_seconds)
+def cookie_for(tokens: IssuedTokens) -> CookieSpec:
+    return refresh_cookie_spec(tokens.refresh_token, get_settings().refresh_token_ttl_seconds)
 
 
-def cleared_cookie() -> str:
-    return clear_refresh_cookie()
+def cleared_cookie() -> CookieSpec:
+    return clear_refresh_cookie_spec()

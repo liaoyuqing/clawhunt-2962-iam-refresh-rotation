@@ -27,6 +27,16 @@ def _env_int(name: str, default: int) -> int:
         raise ConfigError(f"{name} must be an integer, got: {raw!r}") from exc
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a number, got: {raw!r}") from exc
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
@@ -35,14 +45,20 @@ class Settings:
     access_token_ttl_seconds: int = 900
     refresh_token_ttl_seconds: int = 14 * 24 * 3600
     session_absolute_ttl_seconds: int = 30 * 24 * 3600
-    refresh_grace_seconds: int = 10
+    refresh_grace_seconds: float = 10.0
     redis_key_prefix: str = "iam:"
     cookie_name: str = "iam_refresh"
     cookie_path: str = "/api/iam/auth"
+    grace_backend: str = "redis"
 
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
+    grace_backend = (os.environ.get("IAM_GRACE_BACKEND") or "redis").strip().lower()
+    if grace_backend not in ("redis", "memory"):
+        raise ConfigError(
+            f"IAM_GRACE_BACKEND must be 'redis' or 'memory', got: {grace_backend!r}"
+        )
     return Settings(
         database_url=_env("IAM_DATABASE_URL"),
         redis_url=(os.environ.get("IAM_REDIS_URL") or "").strip() or None,
@@ -50,8 +66,9 @@ def get_settings() -> Settings:
         access_token_ttl_seconds=_env_int("IAM_ACCESS_TOKEN_TTL_SECONDS", 900),
         refresh_token_ttl_seconds=_env_int("IAM_REFRESH_TTL_SECONDS", 14 * 24 * 3600),
         session_absolute_ttl_seconds=_env_int("IAM_SESSION_ABSOLUTE_TTL_SECONDS", 30 * 24 * 3600),
-        refresh_grace_seconds=_env_int("IAM_REFRESH_GRACE_SECONDS", 10),
+        refresh_grace_seconds=_env_float("IAM_REFRESH_GRACE_SECONDS", 10.0),
         redis_key_prefix=(os.environ.get("IAM_REDIS_KEY_PREFIX") or "iam:"),
+        grace_backend=grace_backend,
     )
 
 

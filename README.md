@@ -8,7 +8,8 @@
 
 - Python 3.11+ / FastAPI / SQLAlchemy 2.x / Alembic
 - PostgreSQL 16（`UUID`、`TIMESTAMPTZ`、`JSONB`、`text[]`，以及 SHA-256 十六进制格式的 CHECK 约束）
-- Redis 7（10 秒并发宽限缓存 + 按令牌粒度的轮换锁）；未配置时自动退化为进程内实现
+- Redis 7（10 秒并发宽限缓存 + 按令牌粒度的轮换锁）；默认 IAM_GRACE_BACKEND=redis，
+  连不上时启动即失败，绝不静默降级；显式 IAM_GRACE_BACKEND=memory 才用进程内实现（单实例/演示）
 - 无第三方 JWT 库：访问令牌是本仓库内实现的 HS256 紧凑令牌，离线脚本可独立复算
 
 ## 目录
@@ -19,8 +20,8 @@ app/
   db.py            Engine / Session 工厂（lazy；SQLite 兜底时补 tz 与 WAL）
   lite.py          SQLite 兜底建表（去掉 PG 专有 CHECK，供裸跑测试/演示）
   models.py        auth_sessions / refresh_tokens / auth_events 三张表
-  token_logic.py   纯逻辑：令牌生成、SHA-256、重放判定、滑动续期、Cookie 组装（只用标准库）
-  grace.py         10 秒宽限缓存：Redis 实现 + 进程内实现
+  token_logic.py   纯逻辑：令牌生成、SHA-256、重放判定、滑动续期、CookieSpec（只用标准库，零 Web 框架）
+  grace.py         10 秒宽限缓存：Redis 实现 + 进程内实现（后端选择与启动自检）
   service.py       签发会话、轮换、重放吊销、事件落库
   routes.py        /api/iam/auth/* 路由
 alembic/versions/0001_auth_sessions_refresh_tokens.py   建表迁移（含索引与约束）
@@ -102,9 +103,17 @@ iam_refresh=<43 字符随机串>; Path=/api/iam/auth; Max-Age=1209600; HttpOnly;
 
 1. **Redis 锁**（`SET NX PX 5000`）：只有拿到锁的请求能轮换，另一个请求等缓存；
 2. **DB 条件更新**（`UPDATE ... WHERE used_at IS NULL`）：即使锁失效/跨进程，只有一行能更新成功，`rowcount == 0` 的一方去读缓存；
-3. **10 秒结果缓存**：先到的请求把「新 access + 新 refresh」整组写进 Redis（`SET EX 10`），后到的请求原样返回同一组值。
+3. **10 秒结果缓存**：先到的请求把「新 access + 新 refresh」整组写进 Redis（`SET PX 10000`），后到的请求原样返回同一组值。
 
 锁只保护「谁先写」，正确性最终由条件更新与缓存内容决定；锁过期（5 秒）也不会导致双发。
+宽限窗口本身不是无限幂等：窗口过后旧令牌再出现即按重放处理（见 `test_ac2_grace_window_expiry_turns_duplicate_into_replay`）。
+
+### 宽限后端选择（不静默降级）
+
+`IAM_GRACE_BACKEND` 默认 `redis`：缺少 `IAM_REDIS_URL` 或 Redis ping 失败时，应用在启动
+lifespan 阶段直接抛 `GraceBackendError`（错误信息点名 `redis` 与修法），不会把问题拖到线上请求，
+也不会退化成进程内存而悄悄破坏多实例并发保证。只有显式 `IAM_GRACE_BACKEND=memory` 才启用
+进程内实现，并在启动日志打印 `WARNING: in-memory grace backend, single-instance only`。
 
 ## 运行方法
 
@@ -121,14 +130,14 @@ alembic upgrade head
 # 4) 起服务（本地调试才需要打开演示登录桩）
 uvicorn app.main:app --port 8000
 
-# 5) 离线自检（不连库，纯标准库，31 项）
+# 5) 离线自检（不连库，纯标准库，34 项；含「导入 token_logic 后 sys.modules 无 fastapi」）
 python scripts/verify_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 12 passed, 2 skipped，EXIT 0
+python -m pytest -q                    # 期望 16 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 14 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 19 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK
@@ -150,8 +159,8 @@ python scripts/demo_flow.py
 ## 已知边界
 
 - 演示登录桩（`/api/iam/auth/dev/login`）不是本单交付范围，生产必须关闭（默认关闭）；
-- 未配置 Redis 时宽限退化为单进程内存实现：多副本部署必须配 Redis，否则跨副本并发会各轮换一次（条件更新仍保证不双发，但第二个副本会返回 401 而不是同一组令牌）；
+- 默认宽限后端是 Redis：没配 `IAM_REDIS_URL` 又不显式选 `memory` 时应用启动即失败（这是有意的 fail-fast）。显式 memory 只适合单副本演示；多副本必须配 Redis，否则跨副本并发会各轮换一次（条件更新仍保证不双发，但第二个副本会返回 401 而不是同一组令牌）；
 - 刷新接口未做 IP/设备风控与速率限制，属于网关层职责；
 - 访问令牌校验为无状态签名校验，不查会话吊销表；会话被吊销后访问令牌最多再活 15 分钟，如需即时失效需在网关加 `sid` 黑名单；
-- 裸跑（SQLite）会跳过 2 条依赖 PostgreSQL 的用例：跨连接行锁、`detail::text` 转换；
+- 裸跑（SQLite）会跳过 3 条依赖 PostgreSQL 的用例：两条跨连接行锁并发、`detail::text` 转换；
 - 小程序登录、第三方 OAuth、密码重置不在本单范围。

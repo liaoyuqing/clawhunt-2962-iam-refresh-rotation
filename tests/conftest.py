@@ -40,6 +40,9 @@ def _shared_env() -> None:
     os.environ.setdefault("IAM_ACCESS_TOKEN_SECRET", secrets.token_hex(32))
     os.environ["IAM_ENABLE_DEV_LOGIN"] = "1"
     os.environ["IAM_REDIS_KEY_PREFIX"] = f"iam2962:t{RUN_ID}:"
+    if not os.environ.get("IAM_REDIS_URL"):
+        # 没有 Redis 的裸跑/单实例场景才允许内存宽限；默认 redis 的行为由安全用例单独覆盖。
+        os.environ.setdefault("IAM_GRACE_BACKEND", "memory")
 
 
 if BASE_URL:
@@ -55,7 +58,7 @@ def pytest_configure(config):
     if LITE:
         print(
             "\n[conftest] IAM_TEST_DATABASE_URL is not set: falling back to a temporary SQLite "
-            "database; PostgreSQL-only tests are skipped (set it to run all 14).\n",
+            "database; PostgreSQL-only tests are skipped (set it to run all 19).\n",
             flush=True,
         )
 
@@ -64,6 +67,7 @@ def pytest_configure(config):
 def migrated_database():
     """PG：建独立 schema → Alembic 迁移 → 结束 DROP；SQLite：按模型建表 → 结束删目录。"""
     if LITE:
+        from app import models  # noqa: F401  # 先导入模型，确保三张表都登记进 Base.metadata
         from app.db import get_engine
         from app.lite import create_all
 

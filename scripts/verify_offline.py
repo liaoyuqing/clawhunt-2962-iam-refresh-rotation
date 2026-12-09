@@ -27,12 +27,13 @@ from app.token_logic import (  # noqa: E402
     REFRESH_TOKEN_LENGTH,
     RefreshState,
     absolute_session_expiry,
-    build_refresh_cookie,
     capped_expiry,
+    clear_refresh_cookie_spec,
     cookie_flags,
     decide_refresh,
     hash_token,
     new_refresh_token,
+    refresh_cookie_spec,
     sign_access_token,
     token_entropy_bytes,
     verify_access_token,
@@ -46,6 +47,9 @@ def check(name: str, ok: bool) -> None:
 
 
 def main() -> int:
+    # 0) 纯标准库：核心逻辑导入后不得把 Web 框架拖进来（CookieSpec 只是数据）
+    check("token logic imports no fastapi", "fastapi" not in sys.modules)
+
     # 1) 刷新令牌：256 位随机、43 字符、不是 JWT、互不相同
     token = new_refresh_token()
     check("refresh token length is 43 chars", len(token) == REFRESH_TOKEN_LENGTH)
@@ -120,8 +124,18 @@ def main() -> int:
     check("wrong secret is rejected", verify_access_token(signed, "other", now=1) is None)
     check("expired token is rejected", verify_access_token(signed, secret, now=3) is None)
 
-    # 6) Cookie 属性与反向对照
-    header = build_refresh_cookie("token-value", 14 * 24 * 3600)
+    # 6) Cookie 属性与反向对照（CookieSpec 是纯数据，header 由脚本按规范拼出）
+    spec = refresh_cookie_spec("token-value", 14 * 24 * 3600)
+    check(
+        "cookie spec carries HttpOnly+Secure+Strict+Path",
+        spec.httponly and spec.secure and spec.samesite.lower() == "strict"
+        and spec.path == "/api/iam/auth",
+    )
+    check("cleared cookie spec has max_age 0", clear_refresh_cookie_spec().max_age == 0)
+    header = (
+        f"{spec.name}={spec.value}; Path={spec.path}; Max-Age={spec.max_age}; "
+        f"HttpOnly; Secure; SameSite={spec.samesite}"
+    )
     flags = cookie_flags(header)
     check("cookie has HttpOnly", flags["httponly"] is True)
     check("cookie has Secure", flags["secure"] is True)

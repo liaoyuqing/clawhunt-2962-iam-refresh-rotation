@@ -13,7 +13,7 @@ from .config import get_settings
 from .db import get_db
 from .models import RefreshToken
 from .service import issue_session, revoke_session, rotate_refresh
-from .token_logic import build_refresh_cookie, clear_refresh_cookie, hash_token
+from .token_logic import clear_refresh_cookie_spec, hash_token, refresh_cookie_spec
 
 router = APIRouter(prefix="/api/iam/auth", tags=["iam-auth"])
 
@@ -40,8 +40,17 @@ def _client_ip(request: Request) -> str | None:
     return request.client.host[:64] if request.client else None
 
 
-def _cookie_header(token: str) -> str:
-    return build_refresh_cookie(token, get_settings().refresh_token_ttl_seconds)
+def _apply_cookie(response: Response, spec) -> None:
+    """Cookie 属性由纯逻辑层的 CookieSpec 给出，Web 层只负责落到响应头。"""
+    response.set_cookie(
+        key=spec.name,
+        value=spec.value,
+        max_age=spec.max_age,
+        path=spec.path,
+        secure=spec.secure,
+        httponly=spec.httponly,
+        samesite=spec.samesite,
+    )
 
 
 def _dev_login_enabled() -> bool:
@@ -71,7 +80,10 @@ def refresh(
     response.status_code = result.status_code
     response.headers.update(NO_STORE)
     if result.refresh_token:
-        response.headers.append("set-cookie", _cookie_header(result.refresh_token))
+        _apply_cookie(
+            response,
+            refresh_cookie_spec(result.refresh_token, settings.refresh_token_ttl_seconds),
+        )
     return result.body
 
 
@@ -94,7 +106,7 @@ def logout(
                 ip=_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
             )
-    response.headers.append("set-cookie", clear_refresh_cookie())
+    _apply_cookie(response, clear_refresh_cookie_spec())
     response.headers.update(NO_STORE)
     return {"revoked": revoked}
 
@@ -122,7 +134,10 @@ def dev_login(
         user_agent=request.headers.get("user-agent"),
         amr=payload.amr,
     )
-    response.headers.append("set-cookie", _cookie_header(tokens.refresh_token))
+    _apply_cookie(
+        response,
+        refresh_cookie_spec(tokens.refresh_token, get_settings().refresh_token_ttl_seconds),
+    )
     response.headers.update(NO_STORE)
     return tokens.body()
 

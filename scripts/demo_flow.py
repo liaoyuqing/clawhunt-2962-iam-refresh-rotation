@@ -24,6 +24,7 @@ LITE_DIR: Path | None = None
 if LITE:
     LITE_DIR = Path(tempfile.mkdtemp(prefix="iam2962_demo_"))
     os.environ["IAM_DATABASE_URL"] = f"sqlite+pysqlite:///{(LITE_DIR / 'iam_demo.db').as_posix()}"
+    os.environ.setdefault("IAM_GRACE_BACKEND", "memory")  # 单进程演示：显式内存后端
 
 os.environ.setdefault("IAM_ENABLE_DEV_LOGIN", "1")
 os.environ.setdefault("IAM_REFRESH_GRACE_SECONDS", "1")  # 演示里把 10 秒窗口压到 1 秒，省等待
@@ -33,9 +34,13 @@ from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 
 from app.db import get_engine, get_sessionmaker  # noqa: E402
+from app.grace import get_grace_store  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import AuthEvent, AuthSession, RefreshToken  # noqa: E402
 from app.token_logic import cookie_flags, hash_token  # noqa: E402
+
+
+print(f"grace backend: {get_grace_store().backend}")
 
 
 def mask(token: str) -> str:
