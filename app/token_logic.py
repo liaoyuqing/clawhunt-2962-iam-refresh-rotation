@@ -1,0 +1,193 @@
+"""刷新令牌/访问令牌的纯逻辑（只用标准库，可离线导入）。
+
+设计要点：
+* 刷新令牌是 32 字节（256 位）随机串，base64url 无填充编码成 43 个字符，不是 JWT；
+* 数据库只存 SHA-256 十六进制摘要，摘要 64 字符定长（迁移里有 CHECK 约束）；
+* 访问令牌是本模块自实现的 HS256 紧凑令牌，不引第三方 JWT 库（依赖更少、行为可离线验证）；
+* 重放判定、宽限窗口判定、滑动续期与 30 天硬顶都是纯函数，便于 `scripts/verify_offline.py` 在无数据库环境复算。
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+REFRESH_TOKEN_BYTES = 32
+REFRESH_TOKEN_LENGTH = 43  # base64url(32 bytes) 去掉填充后的长度
+COOKIE_NAME = "iam_refresh"
+COOKIE_PATH = "/api/iam/auth"
+
+# 重放/轮换判定结果
+OUTCOME_ROTATE = "rotate"
+OUTCOME_GRACE = "grace_replay"
+OUTCOME_REUSE = "refresh_reuse_detected"
+OUTCOME_IN_PROGRESS = "refresh_in_progress"
+OUTCOME_UNKNOWN = "refresh_token_unknown"
+OUTCOME_REVOKED = "refresh_token_revoked"
+OUTCOME_EXPIRED = "refresh_token_expired"
+OUTCOME_SESSION_REVOKED = "session_revoked"
+OUTCOME_SESSION_EXPIRED = "session_expired"
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def new_refresh_token() -> str:
+    """256 位熵的 URL 安全随机串（43 字符），不是 JWT。"""
+    return secrets.token_urlsafe(REFRESH_TOKEN_BYTES)
+
+
+def hash_token(token: str) -> str:
+    """入库前的 SHA-256 十六进制摘要；原文不落在任何列里。"""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def token_entropy_bytes(token: str) -> int:
+    """解码回原始随机字节数（用于断言确实是 256 位）。"""
+    padding = "=" * (-len(token) % 4)
+    return len(base64.urlsafe_b64decode(token + padding))
+
+
+def sliding_expiry(now: datetime, ttl_seconds: int) -> datetime:
+    """14 天滑动续期：每次成功轮换都把刷新令牌的过期时间往后推。"""
+    return now + timedelta(seconds=ttl_seconds)
+
+
+def absolute_session_expiry(created_at: datetime, absolute_ttl_seconds: int) -> datetime:
+    """会话硬顶：从建立那一刻起最多 30 天，与滑动续期无关。"""
+    return created_at + timedelta(seconds=absolute_ttl_seconds)
+
+
+def capped_expiry(now: datetime, ttl_seconds: int, session_created_at: datetime, absolute_ttl_seconds: int) -> datetime:
+    """滑动续期与 30 天硬顶取较早者：硬顶之后不再延展。"""
+    return min(
+        sliding_expiry(now, ttl_seconds),
+        absolute_session_expiry(session_created_at, absolute_ttl_seconds),
+    )
+
+
+@dataclass(frozen=True)
+class RefreshState:
+    """从库里/缓存里读到的、判定重放所需的最小状态。"""
+
+    found: bool
+    revoked: bool = False
+    expired: bool = False
+    used: bool = False
+    session_revoked: bool = False
+    session_expired: bool = False
+    grace_record: bool = False
+    grace_window_open: bool = False
+    session_absolute_expired: bool = False
+
+
+def decide_refresh(state: RefreshState) -> str:
+    """纯函数：给一个刷新令牌的当前状态，返回该走哪个分支。
+
+    顺序即安全优先级：认不出的、被吊销的、过期的都不签发；已用过的令牌只有
+    在「宽限窗口内且能取到当时那组结果」时才算并发重复，否则一律按重放处理。
+    """
+    if not state.found:
+        return OUTCOME_UNKNOWN
+    if state.revoked:
+        return OUTCOME_REVOKED
+    if state.session_revoked:
+        return OUTCOME_SESSION_REVOKED
+    if state.session_absolute_expired:
+        return OUTCOME_SESSION_EXPIRED
+    if state.expired or state.session_expired:
+        return OUTCOME_EXPIRED
+    if state.used:
+        if state.grace_record:
+            return OUTCOME_GRACE
+        if state.grace_window_open:
+            return OUTCOME_IN_PROGRESS
+        return OUTCOME_REUSE
+    return OUTCOME_ROTATE
+
+
+def _b64u(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64u_decode(text: str) -> bytes:
+    padding = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + padding)
+
+
+ACCESS_HEADER = _b64u(json.dumps({"alg": "HS256", "typ": "IAM-AT"}, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+
+
+def sign_access_token(claims: dict, secret: str) -> str:
+    """HS256 紧凑令牌：header.payload.signature，payload 由调用方给 exp/iat。"""
+    body = _b64u(json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    signing_input = f"{ACCESS_HEADER}.{body}".encode("utf-8")
+    signature = _b64u(hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest())
+    return f"{ACCESS_HEADER}.{body}.{signature}"
+
+
+def verify_access_token(token: str, secret: str, *, now: float | None = None) -> dict | None:
+    """校验签名与 exp；任何异常都返回 None（调用方按 401 处理）。"""
+    try:
+        header, body, signature = token.split(".")
+    except (AttributeError, ValueError):
+        return None
+    expected = _b64u(
+        hmac.new(secret.encode("utf-8"), f"{header}.{body}".encode("utf-8"), hashlib.sha256).digest()
+    )
+    if not hmac.compare_digest(expected, signature):
+        return None
+    try:
+        claims = json.loads(_b64u_decode(body))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    exp = claims.get("exp")
+    if not isinstance(exp, int):
+        return None
+    if exp <= int(now if now is not None else time.time()):
+        return None
+    return claims
+
+
+def build_refresh_cookie(value: str, max_age_seconds: int) -> str:
+    """刷新令牌 Cookie：HttpOnly + Secure + SameSite=Strict + Path=/api/iam/auth。"""
+    return "; ".join([
+        f"{COOKIE_NAME}={value}",
+        f"Path={COOKIE_PATH}",
+        f"Max-Age={int(max_age_seconds)}",
+        "HttpOnly",
+        "Secure",
+        "SameSite=Strict",
+    ])
+
+
+def clear_refresh_cookie() -> str:
+    return build_refresh_cookie("", 0)
+
+
+def cookie_flags(set_cookie_header: str) -> dict:
+    """把一条 Set-Cookie 解析成标志位，供断言与反向对照使用。"""
+    parts = [p.strip() for p in set_cookie_header.split(";")]
+    lowered = [p.lower() for p in parts]
+    path = next((p.split("=", 1)[1] for p in parts if p.lower().startswith("path=")), "")
+    samesite = next((p.split("=", 1)[1] for p in parts if p.lower().startswith("samesite=")), "")
+    max_age = next((p.split("=", 1)[1] for p in parts if p.lower().startswith("max-age=")), "")
+    return {
+        "httponly": "httponly" in lowered,
+        "secure": "secure" in lowered,
+        "samesite": samesite,
+        "path": path,
+        "max_age": max_age,
+    }
+
+
+def iso(ts: datetime) -> str:
+    """统一用 UTC ISO-8601（秒粒度）输出时间，便于跨进程比对。"""
+    return ts.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")

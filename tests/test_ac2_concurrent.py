@@ -1,0 +1,73 @@
+"""AC2：10 秒内同一刷新令牌的两个并发请求拿到相同的新令牌。"""
+from __future__ import annotations
+
+import threading
+
+from sqlalchemy import select
+
+from app.models import RefreshToken
+from app.token_logic import hash_token
+from tests.support import cookie_value, login
+
+
+def test_ac2_two_concurrent_refresh_requests_get_identical_tokens(client, db):
+    """两个线程用同一条刷新令牌同时打接口：都 200，且新访问令牌/新刷新令牌字面相同。"""
+    issued = login(client)
+
+    results: dict[str, object] = {}
+    barrier = threading.Barrier(2)
+
+    def worker(name: str) -> None:
+        from fastapi.testclient import TestClient
+
+        from app.main import app
+
+        with TestClient(app) as thread_client:
+            barrier.wait(timeout=15)  # 两个线程都就位后再同时发请求
+            results[name] = thread_client.post(
+                "/api/iam/auth/refresh",
+                cookies={"iam_refresh": issued.refresh_token},
+            )
+
+    threads = [threading.Thread(target=worker, args=(f"t{i}",)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert len(results) == 2, "两个并发请求都必须返回"
+
+    responses = list(results.values())
+    assert [r.status_code for r in responses] == [200, 200], [r.text for r in responses]
+    access_tokens = {r.json()["access_token"] for r in responses}
+    refresh_tokens = {cookie_value(r) for r in responses}
+    assert len(access_tokens) == 1, f"并发请求拿到了不同的访问令牌: {len(access_tokens)} 种"
+    assert len(refresh_tokens) == 1, f"并发请求拿到了不同的新刷新令牌: {len(refresh_tokens)} 种"
+    assert refresh_tokens.pop() != issued.refresh_token
+
+    db.rollback()
+    old = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(issued.refresh_token))
+    )
+    children = list(
+        db.scalars(select(RefreshToken).where(RefreshToken.parent_id == old.id))
+    )
+    assert len(children) == 1, "并发重复请求只能落一枚新刷新令牌"
+    family = list(db.scalars(select(RefreshToken).where(RefreshToken.family_id == old.family_id)))
+    assert all(row.revoked_at is None for row in family), "并发重复不得触发重放吊销"
+
+
+def test_ac2_concurrent_double_submit_does_not_revoke_session(client, db):
+    """并发宽限完成后，会话仍然可用（下一个正常刷新请求能成功）。"""
+    issued = login(client)
+    first = client.post(
+        "/api/iam/auth/refresh", cookies={"iam_refresh": issued.refresh_token}
+    )
+    second = client.post(
+        "/api/iam/auth/refresh", cookies={"iam_refresh": issued.refresh_token}
+    )
+    assert first.status_code == second.status_code == 200
+    carried = cookie_value(first)
+    third = client.post(
+        "/api/iam/auth/refresh", cookies={"iam_refresh": carried}
+    )
+    assert third.status_code == 200, third.text

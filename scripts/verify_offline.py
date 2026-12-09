@@ -1,0 +1,142 @@
+"""离线自检：只用标准库，不连数据库/Redis，复算刷新令牌相关的纯逻辑。
+
+用法（仓库根目录）：python scripts/verify_offline.py
+逐项打印 PASS/FAIL，全过退出码 0；任何一项失败退出码 1。
+"""
+from __future__ import annotations
+
+import hashlib
+import pathlib
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from app.token_logic import (  # noqa: E402
+    OUTCOME_EXPIRED,
+    OUTCOME_GRACE,
+    OUTCOME_IN_PROGRESS,
+    OUTCOME_REUSE,
+    OUTCOME_REVOKED,
+    OUTCOME_ROTATE,
+    OUTCOME_SESSION_EXPIRED,
+    OUTCOME_SESSION_REVOKED,
+    OUTCOME_UNKNOWN,
+    REFRESH_TOKEN_LENGTH,
+    RefreshState,
+    absolute_session_expiry,
+    build_refresh_cookie,
+    capped_expiry,
+    cookie_flags,
+    decide_refresh,
+    hash_token,
+    new_refresh_token,
+    sign_access_token,
+    token_entropy_bytes,
+    verify_access_token,
+)
+
+CHECKS: list[tuple[str, bool]] = []
+
+
+def check(name: str, ok: bool) -> None:
+    CHECKS.append((name, bool(ok)))
+
+
+def main() -> int:
+    # 1) 刷新令牌：256 位随机、43 字符、不是 JWT、互不相同
+    token = new_refresh_token()
+    check("refresh token length is 43 chars", len(token) == REFRESH_TOKEN_LENGTH)
+    check("refresh token entropy is 32 bytes (256 bit)", token_entropy_bytes(token) == 32)
+    check("refresh token is not a JWT (no dots)", token.count(".") == 0)
+    samples = {new_refresh_token() for _ in range(2000)}
+    check("2000 draws are all distinct", len(samples) == 2000)
+
+    # 2) 摘要：SHA-256 十六进制，且能对上已知向量
+    check("hash matches known sha256 vector", hash_token("abc") == hashlib.sha256(b"abc").hexdigest())
+    check("hash length is 64 hex chars", len(hash_token(token)) == 64 and all(c in "0123456789abcdef" for c in hash_token(token)))
+    check("hash is deterministic", hash_token(token) == hash_token(token))
+    check("different tokens hash differently", hash_token(token) != hash_token(new_refresh_token()))
+
+    # 3) 重放判定表（9 种状态各一条）
+    check("unknown token -> unknown", decide_refresh(RefreshState(found=False)) == OUTCOME_UNKNOWN)
+    check(
+        "revoked token -> revoked",
+        decide_refresh(RefreshState(found=True, revoked=True, used=True, grace_window_open=True))
+        == OUTCOME_REVOKED,
+    )
+    check(
+        "used token inside grace with cached result -> grace replay",
+        decide_refresh(RefreshState(found=True, used=True, grace_record=True, grace_window_open=True))
+        == OUTCOME_GRACE,
+    )
+    check(
+        "used token inside grace without cached result -> in progress",
+        decide_refresh(RefreshState(found=True, used=True, grace_window_open=True))
+        == OUTCOME_IN_PROGRESS,
+    )
+    check(
+        "used token after grace window -> reuse",
+        decide_refresh(RefreshState(found=True, used=True, grace_window_open=False))
+        == OUTCOME_REUSE,
+    )
+    check(
+        "fresh token -> rotate",
+        decide_refresh(RefreshState(found=True)) == OUTCOME_ROTATE,
+    )
+    check(
+        "expired token -> expired",
+        decide_refresh(RefreshState(found=True, expired=True)) == OUTCOME_EXPIRED,
+    )
+    check(
+        "session revoked beats fresh token",
+        decide_refresh(RefreshState(found=True, session_revoked=True)) == OUTCOME_SESSION_REVOKED,
+    )
+    check(
+        "session absolute 30d cap -> session expired",
+        decide_refresh(RefreshState(found=True, session_absolute_expired=True)) == OUTCOME_SESSION_EXPIRED,
+    )
+
+    # 4) 14 天滑动续期与 30 天硬顶
+    now = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+    created = now - timedelta(days=20)
+    young_session = now - timedelta(days=5)
+    sliding = capped_expiry(now, 14 * 24 * 3600, young_session, 30 * 24 * 3600)
+    check("sliding expiry is 14 days when cap is far", sliding == now + timedelta(days=14))
+    late = now + timedelta(days=9)
+    capped = capped_expiry(late, 14 * 24 * 3600, created, 30 * 24 * 3600)
+    check("expiry is capped at session created_at + 30 days", capped == created + timedelta(days=30))
+    check("absolute session expiry is created_at + 30 days", absolute_session_expiry(created, 30 * 24 * 3600) == created + timedelta(days=30))
+
+    # 5) 访问令牌 HS256 签名 / 校验 / 篡改 / 过期
+    secret = "offline-check-secret-not-a-credential"
+    claims = {"sub": "u-1", "sid": "s-1", "typ": "access", "iat": 1, "exp": 2}
+    signed = sign_access_token(claims, secret)
+    check("access token has 3 segments", len(signed.split(".")) == 3)
+    check("valid token verifies", verify_access_token(signed, secret, now=1) is not None)
+    check("tampered token is rejected", verify_access_token(signed + "x", secret, now=1) is None)
+    check("wrong secret is rejected", verify_access_token(signed, "other", now=1) is None)
+    check("expired token is rejected", verify_access_token(signed, secret, now=3) is None)
+
+    # 6) Cookie 属性与反向对照
+    header = build_refresh_cookie("token-value", 14 * 24 * 3600)
+    flags = cookie_flags(header)
+    check("cookie has HttpOnly", flags["httponly"] is True)
+    check("cookie has Secure", flags["secure"] is True)
+    check("cookie SameSite is Strict", flags["samesite"].lower() == "strict")
+    check("cookie Path is /api/iam/auth", flags["path"] == "/api/iam/auth")
+    check("cookie Max-Age is 14 days", flags["max_age"] == str(14 * 24 * 3600))
+    insecure = cookie_flags("iam_refresh=v; Path=/")
+    check("insecure cookie is detected as missing flags", not (insecure["httponly"] or insecure["secure"] or insecure["samesite"]))
+
+    failures = [name for name, ok in CHECKS if not ok]
+    for index, (name, ok) in enumerate(CHECKS, start=1):
+        print(f"[{'PASS' if ok else 'FAIL'}] {index:02d}. {name}")
+    print(f"\nRESULT: {'PASS' if not failures else 'FAIL'} ({len(CHECKS) - len(failures)}/{len(CHECKS)} checks)")
+    return 0 if not failures else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

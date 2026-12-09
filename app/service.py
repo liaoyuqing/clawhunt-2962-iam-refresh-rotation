@@ -1,0 +1,628 @@
+"""会话签发、刷新轮换、重放检测与 10 秒并发宽限。"""
+from __future__ import annotations
+
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from .config import get_settings
+from .grace import get_grace_store, grace_key, lock_key
+from .models import AuthEvent, AuthSession, RefreshToken
+from .token_logic import (
+    OUTCOME_EXPIRED,
+    OUTCOME_GRACE,
+    OUTCOME_IN_PROGRESS,
+    OUTCOME_REUSE,
+    OUTCOME_REVOKED,
+    OUTCOME_ROTATE,
+    OUTCOME_SESSION_EXPIRED,
+    OUTCOME_SESSION_REVOKED,
+    RefreshState,
+    absolute_session_expiry,
+    build_refresh_cookie, clear_refresh_cookie,
+    capped_expiry,
+    decide_refresh,
+    hash_token,
+    iso,
+    new_refresh_token,
+    sign_access_token,
+    utcnow,
+)
+
+LOCK_TTL_MS = 5000
+GRACE_WAIT_SECONDS = 3.0
+
+
+@dataclass
+class IssuedTokens:
+    """一次签发的结果：访问令牌 + 刷新令牌原文（原文只在这一次响应里出现）。"""
+
+    access_token: str
+    refresh_token: str
+    expires_in: int
+    refresh_expires_at: datetime
+    session_id: uuid.UUID
+    family_id: uuid.UUID
+
+    def body(self) -> dict:
+        return {
+            "access_token": self.access_token,
+            "token_type": "Bearer",
+            "expires_in": self.expires_in,
+            "session_id": str(self.session_id),
+            "refresh_expires_at": iso(self.refresh_expires_at),
+        }
+
+
+@dataclass
+class RefreshResult:
+    status_code: int
+    body: dict
+    refresh_token: str | None = None
+    reuse_detected: bool = False
+    grace_replay: bool = False
+    events: list[str] = field(default_factory=list)
+
+
+def _event(
+    db: Session,
+    *,
+    org_id: uuid.UUID | None,
+    user_id: uuid.UUID | None,
+    session_id: uuid.UUID | None,
+    family_id: uuid.UUID | None,
+    event_type: str,
+    detail: dict,
+    ip: str | None,
+    user_agent: str | None,
+    now: datetime,
+) -> None:
+    """写一条认证事件；detail 里只允许放 id 与摘要前缀，绝不放令牌原文。"""
+    db.add(
+        AuthEvent(
+            org_id=org_id,
+            user_id=user_id,
+            session_id=session_id,
+            family_id=family_id,
+            event_type=event_type,
+            detail=detail,
+            ip=ip,
+            user_agent=(user_agent or None),
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+
+def _access_token(session_row: AuthSession, now: datetime) -> tuple[str, int]:
+    settings = get_settings()
+    ttl = settings.access_token_ttl_seconds
+    claims = {
+        "sub": str(session_row.user_id),
+        "sid": str(session_row.id),
+        "org": str(session_row.org_id),
+        "amr": list(session_row.amr or []),
+        "typ": "access",
+        "iat": int(now.timestamp()),
+        "exp": int(now.timestamp()) + ttl,
+        "jti": uuid.uuid4().hex,
+    }
+    return sign_access_token(claims, settings.access_token_secret), ttl
+
+
+def issue_session(
+    db: Session,
+    *,
+    org_id: uuid.UUID,
+    user_id: uuid.UUID,
+    device_label: str | None = None,
+    ip: str | None = None,
+    user_agent: str | None = None,
+    amr: list[str] | None = None,
+    now: datetime | None = None,
+) -> IssuedTokens:
+    """建立会话并签发第一枚刷新令牌（登录工单对接点：登录校验通过后调用本函数）。"""
+    settings = get_settings()
+    now = now or utcnow()
+    session_id = uuid.uuid4()
+    family_id = uuid.uuid4()
+    raw = new_refresh_token()
+    expires_at = capped_expiry(
+        now, settings.refresh_token_ttl_seconds, now, settings.session_absolute_ttl_seconds
+    )
+    session_row = AuthSession(
+        id=session_id,
+        org_id=org_id,
+        user_id=user_id,
+        device_label=device_label,
+        ip=ip,
+        user_agent=user_agent,
+        amr=amr or [],
+        created_at=now,
+        last_seen_at=now,
+        expires_at=expires_at,
+        created_by=user_id,
+        updated_at=now,
+    )
+    token_row = RefreshToken(
+        id=uuid.uuid4(),
+        org_id=org_id,
+        session_id=session_id,
+        token_hash=hash_token(raw),
+        family_id=family_id,
+        parent_id=None,
+        issued_at=now,
+        expires_at=expires_at,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add_all([session_row, token_row])
+    _event(
+        db,
+        org_id=org_id,
+        user_id=user_id,
+        session_id=session_id,
+        family_id=family_id,
+        event_type="session_created",
+        detail={"device_label": device_label, "token_id": str(token_row.id)},
+        ip=ip,
+        user_agent=user_agent,
+        now=now,
+    )
+    db.commit()
+    access, ttl = _access_token(session_row, now)
+    return IssuedTokens(
+        access_token=access,
+        refresh_token=raw,
+        expires_in=ttl,
+        refresh_expires_at=expires_at,
+        session_id=session_id,
+        family_id=family_id,
+    )
+
+
+def _grace_response(
+    db: Session,
+    store,
+    key: str,
+    cached: dict,
+    *,
+    ip: str | None,
+    user_agent: str | None,
+    now: datetime,
+) -> RefreshResult:
+    """宽限命中：先把缓存里那组令牌原样返回；会话已吊销则作废缓存并 401。
+
+    这一步不能省——否则 family 被吊销后，10 秒内重放旧令牌仍能拿到缓存里的新令牌。
+    """
+    session_id = cached.get("body", {}).get("session_id")
+    session_row = db.get(AuthSession, uuid.UUID(session_id)) if session_id else None
+    if session_row is None or session_row.revoked_at is not None or session_row.deleted_at is not None:
+        store.set(key, {}, ttl_seconds=1)
+        _event(
+            db,
+            org_id=session_row.org_id if session_row else None,
+            user_id=session_row.user_id if session_row else None,
+            session_id=session_row.id if session_row else None,
+            family_id=None,
+            event_type="refresh_grace_rejected",
+            detail={"reason": "session_revoked"},
+            ip=ip,
+            user_agent=user_agent,
+            now=now,
+        )
+        db.commit()
+        return RefreshResult(
+            status_code=401,
+            body={"error": "session_revoked", "message": "session is no longer valid"},
+            events=["refresh_grace_rejected"],
+        )
+    _event(
+        db,
+        org_id=session_row.org_id,
+        user_id=session_row.user_id,
+        session_id=session_row.id,
+        family_id=None,
+        event_type="refresh_grace_replay",
+        detail={"token_hash_prefix": key.rsplit(":", 1)[-1][:12]},
+        ip=ip,
+        user_agent=user_agent,
+        now=now,
+    )
+    db.commit()
+    return RefreshResult(
+        status_code=200,
+        body=cached["body"],
+        refresh_token=cached["refresh_token"],
+        grace_replay=True,
+        events=["refresh_grace_replay"],
+    )
+
+
+def _wait_for_grace(store, key: str, timeout_seconds: float) -> dict | None:
+    """并发重复请求等第一枚请求把结果写进宽限缓存（轮询，最多约 3 秒）。"""
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        payload = store.get(key)
+        if payload:
+            return payload
+        time.sleep(0.04)
+    return None
+
+
+def _reuse(
+    db: Session,
+    *,
+    token_hash: str,
+    org_id: uuid.UUID | None,
+    session_id: uuid.UUID | None,
+    family_id: uuid.UUID | None,
+    user_id: uuid.UUID | None,
+    ip: str | None,
+    user_agent: str | None,
+    now: datetime,
+    reason: str,
+) -> RefreshResult:
+    """重放：吊销整个 family 与对应会话，写 auth_events，返回 401。"""
+    if family_id is not None:
+        db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.family_id == family_id, RefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now, updated_at=now)
+        )
+    if session_id is not None:
+        session_row = db.get(AuthSession, session_id)
+        if session_row is not None and session_row.revoked_at is None:
+            session_row.revoked_at = now
+            session_row.revoke_reason = "refresh_reuse_detected"
+            session_row.updated_at = now
+    _event(
+        db,
+        org_id=org_id,
+        user_id=user_id,
+        session_id=session_id,
+        family_id=family_id,
+        event_type="refresh_reuse_detected",
+        detail={
+            "presented_token_hash_prefix": token_hash[:12],
+            "family_id": str(family_id) if family_id else None,
+            "reason": reason,
+        },
+        ip=ip,
+        user_agent=user_agent,
+        now=now,
+    )
+    db.commit()
+    return RefreshResult(
+        status_code=401,
+        body={
+            "error": "refresh_reuse_detected",
+            "message": "refresh token replay detected; token family and session revoked",
+            "family_revoked": True,
+        },
+        reuse_detected=True,
+        events=["refresh_reuse_detected"],
+    )
+
+
+def rotate_refresh(
+    db: Session,
+    raw_token: str,
+    *,
+    ip: str | None = None,
+    user_agent: str | None = None,
+    now: datetime | None = None,
+) -> RefreshResult:
+    """刷新入口：宽限命中直接复用结果；否则轮换；已用过的令牌按重放吊销全家。"""
+    settings = get_settings()
+    store = get_grace_store()
+    now = now or utcnow()
+    digest = hash_token(raw_token)
+    key = grace_key(settings.redis_key_prefix, digest)
+
+    cached = store.get(key)
+    if cached and cached.get("refresh_token"):
+        return _grace_response(db, store, key, cached, ip=ip, user_agent=user_agent, now=now)
+
+    row = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
+    if row is None:
+        _event(
+            db,
+            org_id=None,
+            user_id=None,
+            session_id=None,
+            family_id=None,
+            event_type="refresh_unknown_token",
+            detail={"presented_token_hash_prefix": digest[:12]},
+            ip=ip,
+            user_agent=user_agent,
+            now=now,
+        )
+        db.commit()
+        return RefreshResult(
+            status_code=401,
+            body={"error": "refresh_token_unknown", "message": "refresh token not recognized"},
+            events=["refresh_unknown_token"],
+        )
+
+    session_row = db.get(AuthSession, row.session_id)
+    used = row.used_at is not None
+    grace_window_open = bool(
+        used
+        and row.used_at is not None
+        and (now - row.used_at).total_seconds() <= settings.refresh_grace_seconds
+    )
+    state = RefreshState(
+        found=True,
+        revoked=row.revoked_at is not None,
+        expired=row.expires_at <= now,
+        used=used,
+        session_revoked=(
+            session_row is None
+            or session_row.revoked_at is not None
+            or session_row.deleted_at is not None
+        ),
+        session_expired=bool(session_row is not None and session_row.expires_at <= now),
+        session_absolute_expired=bool(
+            session_row is not None
+            and now
+            >= absolute_session_expiry(
+                session_row.created_at, settings.session_absolute_ttl_seconds
+            )
+        ),
+        grace_record=False,
+        grace_window_open=grace_window_open,
+    )
+    outcome = decide_refresh(state)
+
+    if outcome == OUTCOME_IN_PROGRESS:
+        cached = _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
+        if cached and cached.get("refresh_token"):
+            return _grace_response(db, store, key, cached, ip=ip, user_agent=user_agent, now=now)
+        return _reuse(
+            db,
+            token_hash=digest,
+            org_id=row.org_id,
+            session_id=row.session_id,
+            family_id=row.family_id,
+            user_id=session_row.user_id if session_row else None,
+            ip=ip,
+            user_agent=user_agent,
+            now=now,
+            reason="replay_without_grace_record",
+        )
+
+    if outcome in (OUTCOME_REVOKED, OUTCOME_SESSION_REVOKED):
+        _event(
+            db,
+            org_id=row.org_id,
+            user_id=session_row.user_id if session_row else None,
+            session_id=row.session_id,
+            family_id=row.family_id,
+            event_type="refresh_on_revoked_token",
+            detail={"presented_token_hash_prefix": digest[:12]},
+            ip=ip,
+            user_agent=user_agent,
+            now=now,
+        )
+        db.commit()
+        code = (
+            "refresh_token_revoked" if outcome == OUTCOME_REVOKED else "session_revoked"
+        )
+        return RefreshResult(
+            status_code=401,
+            body={"error": code, "message": "token or session is already revoked"},
+            events=["refresh_on_revoked_token"],
+        )
+
+    if outcome == OUTCOME_SESSION_EXPIRED:
+        if session_row is not None and session_row.revoked_at is None:
+            session_row.revoked_at = now
+            session_row.revoke_reason = "session_expired"
+            session_row.updated_at = now
+        _event(
+            db,
+            org_id=row.org_id,
+            user_id=session_row.user_id if session_row else None,
+            session_id=row.session_id,
+            family_id=row.family_id,
+            event_type="session_expired",
+            detail={"reason": "absolute_30d_cap"},
+            ip=ip,
+            user_agent=user_agent,
+            now=now,
+        )
+        db.commit()
+        return RefreshResult(
+            status_code=401,
+            body={"error": "session_expired", "message": "session reached its absolute lifetime"},
+            events=["session_expired"],
+        )
+
+    if outcome == OUTCOME_REUSE:
+        return _reuse(
+            db,
+            token_hash=digest,
+            org_id=row.org_id,
+            session_id=row.session_id,
+            family_id=row.family_id,
+            user_id=session_row.user_id if session_row else None,
+            ip=ip,
+            user_agent=user_agent,
+            now=now,
+            reason="replay_after_grace_window",
+        )
+
+    if outcome == OUTCOME_EXPIRED:
+        _event(
+            db,
+            org_id=row.org_id,
+            user_id=session_row.user_id if session_row else None,
+            session_id=row.session_id,
+            family_id=row.family_id,
+            event_type="refresh_token_expired",
+            detail={"reason": "refresh_expired" if row.expires_at <= now else "session_idle_expired"},
+            ip=ip,
+            user_agent=user_agent,
+            now=now,
+        )
+        db.commit()
+        return RefreshResult(
+            status_code=401,
+            body={"error": "refresh_token_expired", "message": "refresh token or session expired"},
+            events=["refresh_token_expired"],
+        )
+
+    # outcome == OUTCOME_ROTATE：正常轮换（并发下由 Redis 锁 + 条件更新保证只轮换一次）
+    lock = store.acquire_lock(lock_key(settings.redis_key_prefix, digest), LOCK_TTL_MS)
+    try:
+        claim = db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.id == row.id, RefreshToken.used_at.is_(None))
+            .values(used_at=now, updated_at=now)
+        )
+        if claim.rowcount == 0:
+            db.rollback()
+            cached = _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
+            if cached and cached.get("refresh_token"):
+                return _grace_response(db, store, key, cached, ip=ip, user_agent=user_agent, now=now)
+            fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
+            fresh_session = db.get(AuthSession, fresh.session_id) if fresh else None
+            return _reuse(
+                db,
+                token_hash=digest,
+                org_id=fresh.org_id if fresh else None,
+                session_id=fresh.session_id if fresh else None,
+                family_id=fresh.family_id if fresh else None,
+                user_id=fresh_session.user_id if fresh_session else None,
+                ip=ip,
+                user_agent=user_agent,
+                now=now,
+                reason="lost_rotation_race",
+            )
+
+        if session_row is None:  # 会话在判定后被删掉：按已吊销处理
+            db.rollback()
+            return RefreshResult(
+                status_code=401,
+                body={"error": "session_revoked", "message": "session is no longer valid"},
+            )
+        new_raw = new_refresh_token()
+        new_expires_at = capped_expiry(
+            now,
+            settings.refresh_token_ttl_seconds,
+            session_row.created_at,
+            settings.session_absolute_ttl_seconds,
+        )
+        new_row = RefreshToken(
+            id=uuid.uuid4(),
+            org_id=row.org_id,
+            session_id=row.session_id,
+            token_hash=hash_token(new_raw),
+            family_id=row.family_id,
+            parent_id=row.id,
+            issued_at=now,
+            expires_at=new_expires_at,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(new_row)
+        session_row.last_seen_at = now
+        session_row.expires_at = capped_expiry(
+            now,
+            settings.refresh_token_ttl_seconds,
+            session_row.created_at,
+            settings.session_absolute_ttl_seconds,
+        )
+        session_row.updated_at = now
+        _event(
+            db,
+            org_id=row.org_id,
+            user_id=session_row.user_id,
+            session_id=row.session_id,
+            family_id=row.family_id,
+            event_type="refresh_rotated",
+            detail={"previous_token_id": str(row.id), "new_token_id": str(new_row.id)},
+            ip=ip,
+            user_agent=user_agent,
+            now=now,
+        )
+        db.commit()
+
+        access, ttl = _access_token(session_row, now)
+        tokens = IssuedTokens(
+            access_token=access,
+            refresh_token=new_raw,
+            expires_in=ttl,
+            refresh_expires_at=new_expires_at,
+            session_id=session_row.id,
+            family_id=row.family_id,
+        )
+        body = tokens.body()
+        store.set(
+            key,
+            {
+                "body": body,
+                "refresh_token": new_raw,
+                "refresh_expires_at": iso(new_expires_at),
+                "rotated_at": iso(now),
+            },
+            ttl_seconds=settings.refresh_grace_seconds,
+        )
+        return RefreshResult(
+            status_code=200, body=body, refresh_token=new_raw, events=["refresh_rotated"]
+        )
+    finally:
+        if lock:
+            store.release_lock(lock_key(settings.redis_key_prefix, digest), lock)
+
+
+def revoke_session(
+    db: Session,
+    session_id: uuid.UUID,
+    *,
+    reason: str,
+    ip: str | None = None,
+    user_agent: str | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """登出：会话与其 family 一并吊销，返回是否真的吊销了。"""
+    now = now or utcnow()
+    session_row = db.get(AuthSession, session_id)
+    if session_row is None:
+        return False
+    db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.session_id == session_id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now, updated_at=now)
+    )
+    if session_row.revoked_at is None:
+        session_row.revoked_at = now
+        session_row.revoke_reason = reason
+        session_row.updated_at = now
+    _event(
+        db,
+        org_id=session_row.org_id,
+        user_id=session_row.user_id,
+        session_id=session_id,
+        family_id=None,
+        event_type="session_revoked",
+        detail={"reason": reason},
+        ip=ip,
+        user_agent=user_agent,
+        now=now,
+    )
+    db.commit()
+    return True
+
+
+def cookie_for(tokens: IssuedTokens) -> str:
+    return build_refresh_cookie(tokens.refresh_token, get_settings().refresh_token_ttl_seconds)
+
+
+def cleared_cookie() -> str:
+    return clear_refresh_cookie()
