@@ -38,7 +38,7 @@ tests/                      pytest，按 AC 编号组织
 | 表 | 关键列 | 说明 |
 | --- | --- | --- |
 | `auth_sessions` | `id`(=sid)、`org_id`、`user_id`、`device_label`、`ip`、`user_agent`、`amr`、`created_at`、`last_seen_at`、`expires_at`、`revoked_at`、`revoke_reason` | 一条登录一条会话；`id` 即访问令牌里的 `sid` |
-| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`rotated_to`、`rotated_at`、`superseded_used_at`、`issued_at`、`expires_at`、`used_at`、`revoked_at` | 只存摘要，不存原文；`parent_id`/`rotated_to` 串成家族链，后两列支撑三态判定 |
+| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`rotated_to`、`rotated_at`、`issued_at`、`expires_at`、`used_at`、`revoked_at` | 只存摘要，不存原文；`parent_id`/`rotated_to` 串成家族链；「继任是否已用」运行期经 `rotated_to` 派生，不额外加列 |
 | `auth_events` | `event_type`、`session_id`、`family_id`、`detail`(JSONB)、`ip`、`user_agent`、`created_at` | 审计流水；`detail` 里只放 id、`token_ref`（`hash8:<摘要前 8 位>`）、`reason`、`client_ip`、`user_agent` |
 
 三张表都带 `id`(UUID) / `org_id` / `created_at` / `updated_at` / `deleted_at`（`auth_events` 为事件表，按约定保留 `org_id`/`created_at`/`updated_at`）。
@@ -48,7 +48,7 @@ tests/                      pytest，按 AC 编号组织
 ## 令牌生命周期
 
 ```
-登录 (POST /api/iam/auth/dev/login 为演示桩；生产接登录工单)
+登录（登录工单校验通过后调用 app.service.issue_session；本仓库不提供登录端点）
   |
   +--> auth_sessions 一行 (id = sid, created_at = T0)
   +--> refresh_tokens 一行 (token_hash = sha256(R0), family_id = F, parent_id = NULL)
@@ -64,9 +64,9 @@ POST /api/iam/auth/refresh  (Cookie: iam_refresh=R0)
   |                            +--> Redis 暂存这组结果 10 秒 (key = grace:<sha256(R0)>)
   |
   +-- R0.used_at 非空 ----> 三态判定：
-       |   R1 未用过 (superseded_used_at IS NULL) 且 now - rotated_at <= 10s  -> duplicate
+       |   R1 未用过 (rotated_to -> used_at IS NULL) 且 now - rotated_at <= 10s -> duplicate
        |        -> 等/读 Redis 里赢家那组结果，原样返回（不判重放）
-       |   R1 已被使用 (superseded_used_at 非空)                              -> replay
+       |   R1 已被使用 (rotated_to 指向的行 used_at 非空)                     -> replay
        |   now - rotated_at > 10s                                          -> replay
        |
        +--> replay：401 refresh_reuse_detected
@@ -78,6 +78,9 @@ T0 + 30 天 ----> 会话硬顶：任何刷新都 401 session_expired，并吊销
 ```
 
 生命周期参数（都可环境变量覆盖）：访问令牌 15 分钟、刷新令牌 14 天滑动、会话绝对上限 30 天、并发宽限 10 秒。
+每次刷新成功都写 `last_seen_at = now`，并令 `expires_at = min(last_seen_at + 14d, created_at + 30d)`：
+滑动窗口跟着活动时间走，硬顶由 `created_at` 固定；`now >= created_at + 30d` 时刷新入口直接
+401 `session_expired` 并吊销会话。
 
 ## 刷新接口行为矩阵（三态）
 
@@ -118,9 +121,9 @@ iam_refresh=<43 字符随机串>; Path=/api/iam/auth; Max-Age=1209600; HttpOnly;
    同一语句写入 `used_at`、`rotated_to`、`rotated_at`；
 3. **10 秒结果缓存**：赢家把「新 access + 新 refresh」整组写进 Redis，输家在窗口内读到同一组值。
 
-关键约束：**宽限不是幂等**。输家必须再判一次三态——只有 `superseded_used_at IS NULL` 且
-`now - rotated_at <= 10s` 才允许复用缓存。继任令牌一旦被使用（它自己的轮换会把父行的
-`superseded_used_at` 回填），旧令牌的任何提交都必须按重放处理，与剩余窗口无关。
+关键约束：**宽限不是幂等**。输家必须再判一次三态——只有「继任行经 `rotated_to` 查出来的
+`used_at` 仍为空」且 `now - rotated_at <= 10s` 才允许复用缓存。继任令牌一旦被使用（它自己的
+轮换会写它自己的 `used_at`），旧令牌的任何提交都必须按重放处理，与剩余窗口无关。
 这堵住了「攻击者拿到旧令牌，等合法用户用新令牌续期后再回放」的绕过路径。
 
 ### 宽限后端选择（不静默降级）
@@ -169,7 +172,7 @@ python -m pip install -r requirements.txt
 # 3) 建库迁移
 alembic upgrade head
 
-# 4) 起服务（本地调试才需要打开演示登录桩）
+# 4) 起服务（登录端点由登录工单提供，本服务只暴露刷新/登出）
 uvicorn app.main:app --port 8000
 
 # 5) 离线自检（不连库，纯标准库，43 项；含「导入 token_logic 后 sys.modules 无 fastapi」）
@@ -180,9 +183,9 @@ python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 22 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 25 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 25 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 28 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK
@@ -190,8 +193,8 @@ python scripts/demo_flow.py
 ```
 
 首次登录请接登录工单：把「校验账号密码/验证码」之后的会话签发调用指向
-`app.service.issue_session(...)`，即得到与演示桩完全一致的会话与 Cookie；
-演示桩路由只在 `IAM_ENABLE_DEV_LOGIN=1` 时注册。
+`app.service.issue_session(...)`，即得到与会话表一致的会话与 Cookie。
+本仓库没有任何开发登录端点或开关（有两条用例遍历路由表与 OpenAPI 断言这一点）。
 
 ## 安全要点
 
@@ -204,7 +207,7 @@ python scripts/demo_flow.py
 
 ## 已知边界
 
-- 演示登录桩（`/api/iam/auth/dev/login`）不是本单交付范围，生产必须关闭（默认关闭）；
+- 不提供任何开发登录后门：仓库里没有 `/dev/login` 路由，也没有 `IAM_ENABLE_DEV_LOGIN` 开关；测试与 demo 都直接用正服务端的 `issue_session()` 建会话；
 - 默认宽限后端是 Redis：没配 `IAM_REDIS_URL` 又不显式选 `memory` 时应用启动即失败（这是有意的 fail-fast）。显式 memory 只适合单副本演示；多副本必须配 Redis，否则跨副本并发会各轮换一次（条件更新仍保证不双发，但第二个副本会在等不到缓存后返回 401 而不是同一组令牌）；
 - 条件更新依赖数据库行锁：SQLite 下同一进程的并发由 `BEGIN IMMEDIATE`/busy timeout 串行化，语义与 PG 行锁一致，但跨连接行锁用例只在 PG 上跑（裸跑时 skip）；离线脚本 `scripts/ac2_offline.py` 用纯标准库复现同一语义；
 - 刷新接口未做 IP/设备风控与速率限制，属于网关层职责；

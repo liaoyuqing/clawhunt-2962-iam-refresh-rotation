@@ -95,7 +95,9 @@ def test_ac1_duplicate_within_grace_window_returns_same_tokens(client, db):
     assert rows[0].used_at is not None
     assert rows[0].rotated_at is not None, "抢占成功必须记下 rotated_at"
     assert rows[0].rotated_to == rows[1].id, "rotated_to 必须指向继任令牌"
-    assert rows[0].superseded_used_at is None, "继任令牌尚未使用，才允许并发宽限"
+    assert db.scalar(
+        select(RefreshToken.used_at).where(RefreshToken.id == rows[0].rotated_to)
+    ) is None, "继任令牌尚未使用，才允许并发宽限（该状态由 rotated_to 实时派生）"
     assert rows[0].revoked_at is None and rows[1].revoked_at is None
 
     db.rollback()
@@ -123,7 +125,9 @@ def test_ac1_replay_after_successor_used_is_rejected_within_grace_window(client,
     )
     assert old is not None
     assert old.rotated_at is not None
-    assert old.superseded_used_at is not None, "继任令牌被使用后必须回填 superseded_used_at"
+    assert db.scalar(
+        select(RefreshToken.used_at).where(RefreshToken.id == old.rotated_to)
+    ) is not None, "继任令牌被使用后，经 rotated_to 派生即可判定重放"
 
     replay = refresh(client, issued.refresh_token)  # 与第二次刷新几乎同时，远小于 10 秒
     assert replay.status_code == 401, replay.text

@@ -6,9 +6,11 @@ from tests.support import cookie_value, login, refresh, set_cookie_header
 
 
 def test_ac4_set_cookie_has_httponly_secure_samesite_strict(client):
-    """登录与刷新两条响应都必须带齐 Cookie 安全属性，且 Path 限定在 /api/iam/auth。"""
+    """刷新与登出两条响应都必须带齐 Cookie 安全属性，且 Path 限定在 /api/iam/auth。"""
     issued = login(client)
-    header = set_cookie_header(issued.response)
+    rotated = refresh(client, issued.refresh_token)
+    assert rotated.status_code == 200
+    header = set_cookie_header(rotated)
     flags = cookie_flags(header)
 
     assert header.startswith(f"{COOKIE_NAME}=")
@@ -18,13 +20,13 @@ def test_ac4_set_cookie_has_httponly_secure_samesite_strict(client):
     assert flags["path"] == "/api/iam/auth", f"Path 不对: {header}"
     assert flags["max_age"] == "1209600", f"Cookie 有效期应为 14 天: {header}"
 
-    rotated = refresh(client, issued.refresh_token)
-    assert rotated.status_code == 200
-    rotated_flags = cookie_flags(set_cookie_header(rotated))
-    assert rotated_flags["httponly"] is True
-    assert rotated_flags["secure"] is True
-    assert rotated_flags["samesite"].lower() == "strict"
-    assert rotated_flags["path"] == "/api/iam/auth"
+    cleared = client.post("/api/iam/auth/logout", cookies={COOKIE_NAME: cookie_value(rotated)})
+    cleared_flags = cookie_flags(set_cookie_header(cleared))
+    assert cleared_flags["httponly"] is True
+    assert cleared_flags["secure"] is True
+    assert cleared_flags["samesite"].lower() == "strict"
+    assert cleared_flags["path"] == "/api/iam/auth"
+    assert cleared_flags["max_age"] == "0", "登出必须把 Cookie 立即清掉"
 
 
 def test_ac4_flags_check_detects_insecure_cookie():

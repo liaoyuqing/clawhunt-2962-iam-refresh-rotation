@@ -72,7 +72,7 @@ def grace_decision(
     *,
     used_at: datetime | None,
     rotated_at: datetime | None,
-    superseded_used_at: datetime | None,
+    successor_used_at: datetime | None,
     now: datetime,
     grace_seconds: float,
 ) -> GraceDecision:
@@ -82,9 +82,10 @@ def grace_decision(
     2) 已用过且距轮换不超过宽限秒数 -> CONCURRENT（返回当时那组令牌）；
     3) 其余（超出窗口 / 没有轮换时间戳）-> REPLAY。
 
-    本函数只处理「已用过」的令牌；从未使用过的令牌由 decide_refresh 直接放行轮换。
+    successor_used_at 不是表里的列，由调用方按 rotated_to 实时派生；本函数只处理
+    「已用过」的令牌，从未使用过的令牌由 decide_refresh 直接放行轮换。
     """
-    if superseded_used_at is not None:
+    if successor_used_at is not None:
         return GraceDecision.REPLAY
     if used_at is None:
         raise ValueError("grace_decision applies only to used refresh tokens")
@@ -106,7 +107,11 @@ def absolute_session_expiry(created_at: datetime, absolute_ttl_seconds: int) -> 
 
 
 def capped_expiry(now: datetime, ttl_seconds: int, session_created_at: datetime, absolute_ttl_seconds: int) -> datetime:
-    """滑动续期与 30 天硬顶取较早者：硬顶之后不再延展。"""
+    """滑动续期与 30 天硬顶取较早者：expires_at = min(now + 14d, created_at + 30d)。
+
+    会话只要在活动，14 天窗口就跟着 last_seen_at 往前滚；但硬顶由 created_at 固定，
+    到了第 30 天无论多活跃都不再延展（刷新入口据此返回 401 session_expired）。
+    """
     return min(
         sliding_expiry(now, ttl_seconds),
         absolute_session_expiry(session_created_at, absolute_ttl_seconds),

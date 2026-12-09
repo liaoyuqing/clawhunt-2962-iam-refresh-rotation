@@ -1,30 +1,24 @@
-"""HTTP 路由：POST /api/iam/auth/refresh 及其配套（dev 登录桩、登出）。"""
+"""HTTP 路由：POST /api/iam/auth/refresh 及其配套（登出）。
+
+本服务不提供任何开发登录端点：登录校验属于登录工单，登录成功后由服务端调用
+`app.service.issue_session()` 建立会话；测试用同一函数直接建会话，不经过 HTTP 后门。
+"""
 from __future__ import annotations
 
-import os
-from uuid import UUID
-
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Body, Depends, Request, Response
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import get_settings
 from .db import get_db
 from .models import RefreshToken
-from .service import issue_session, revoke_session, rotate_refresh
+from .service import revoke_session, rotate_refresh
 from .token_logic import clear_refresh_cookie_spec, hash_token, refresh_cookie_spec
 
 router = APIRouter(prefix="/api/iam/auth", tags=["iam-auth"])
 
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-
-
-class LoginRequest(BaseModel):
-    org_id: UUID
-    user_id: UUID
-    device_label: str | None = Field(default=None, max_length=120)
-    amr: list[str] = Field(default_factory=list)
 
 
 class RefreshRequest(BaseModel):
@@ -51,10 +45,6 @@ def _apply_cookie(response: Response, spec) -> None:
         httponly=spec.httponly,
         samesite=spec.samesite,
     )
-
-
-def _dev_login_enabled() -> bool:
-    return os.environ.get("IAM_ENABLE_DEV_LOGIN", "").strip() == "1"
 
 
 @router.post("/refresh")
@@ -109,37 +99,6 @@ def logout(
     _apply_cookie(response, clear_refresh_cookie_spec())
     response.headers.update(NO_STORE)
     return {"revoked": revoked}
-
-
-@router.post("/dev/login")
-def dev_login(
-    payload: LoginRequest,
-    request: Request,
-    response: Response,
-    db: Session = Depends(get_db),
-):
-    """登录接口桩：只在 IAM_ENABLE_DEV_LOGIN=1 时存在，供本单测试与演示建会话用。
-
-    真实登录（口令/多因素校验）属于 S2-IAM 登录工单，本单的对接点是
-    `app.service.issue_session()`：登录校验通过后调用它即可建立会话。
-    """
-    if not _dev_login_enabled():
-        raise HTTPException(status_code=404, detail="Not Found")
-    tokens = issue_session(
-        db,
-        org_id=payload.org_id,
-        user_id=payload.user_id,
-        device_label=payload.device_label,
-        ip=_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-        amr=payload.amr,
-    )
-    _apply_cookie(
-        response,
-        refresh_cookie_spec(tokens.refresh_token, get_settings().refresh_token_ttl_seconds),
-    )
-    response.headers.update(NO_STORE)
-    return tokens.body()
 
 
 @router.get("/whoami")

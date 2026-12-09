@@ -50,7 +50,6 @@ def upgrade() -> None:
         sa.Column("parent_id", sa.Uuid(), nullable=True),
         sa.Column("rotated_to", sa.Uuid(), nullable=True),
         sa.Column("rotated_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("superseded_used_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("issued_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("used_at", sa.DateTime(timezone=True), nullable=True),

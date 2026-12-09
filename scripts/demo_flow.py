@@ -26,7 +26,6 @@ if LITE:
     os.environ["IAM_DATABASE_URL"] = f"sqlite+pysqlite:///{(LITE_DIR / 'iam_demo.db').as_posix()}"
     os.environ.setdefault("IAM_GRACE_BACKEND", "memory")  # 单进程演示：显式内存后端
 
-os.environ.setdefault("IAM_ENABLE_DEV_LOGIN", "1")
 os.environ.setdefault("IAM_REFRESH_GRACE_SECONDS", "1")  # 演示里把 10 秒窗口压到 1 秒，省等待
 os.environ.setdefault("IAM_ACCESS_TOKEN_SECRET", uuid.uuid4().hex + uuid.uuid4().hex)
 
@@ -37,7 +36,8 @@ from app.db import get_engine, get_sessionmaker  # noqa: E402
 from app.grace import get_grace_store  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import AuthEvent, AuthSession, RefreshToken  # noqa: E402
-from app.token_logic import cookie_flags, hash_token  # noqa: E402
+from app.service import issue_session  # noqa: E402
+from app.token_logic import cookie_flags, hash_token, iso  # noqa: E402
 
 
 print(f"grace backend: {get_grace_store().backend}")
@@ -56,15 +56,24 @@ def refresh_header(response) -> str:
     return [h for h in response.headers.get_list("set-cookie") if h.startswith("iam_refresh=")][0]
 
 
-def login(client: TestClient, label: str):
-    org_id, user_id = uuid.uuid4(), uuid.uuid4()
-    response = client.post("/api/iam/auth/dev/login", json={
-        "org_id": str(org_id), "user_id": str(user_id),
-        "device_label": label, "amr": ["pwd"],
-    })
-    assert response.status_code == 200, response.text
-    body = response.json()
-    return body, refresh_cookie(response), refresh_header(response)
+def login(label: str):
+    """登录工单的对接点：服务端调用 issue_session 建会话并下发刷新令牌。"""
+    session = get_sessionmaker()()
+    try:
+        tokens = issue_session(
+            session,
+            org_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            device_label=label,
+            ip="198.51.100.10",
+            user_agent="demo/1.0",
+            amr=["pwd"],
+        )
+    finally:
+        session.close()
+    body = dict(tokens.body())
+    body["refresh_expires_at"] = iso(tokens.refresh_expires_at)
+    return body, tokens.refresh_token
 
 
 def prepare_schema() -> None:
@@ -82,21 +91,22 @@ def main() -> int:
     prepare_schema()
     client = TestClient(app)
 
-    print("== 1. 登录（登录工单未接入，演示用开发桩） ==")
-    body, rt0, header0 = login(client, "demo-laptop")
+    print("== 1. 建立会话（服务端调用 issue_session，登录校验属于登录工单） ==")
+    body, rt0 = login("demo-laptop")
     sid = body["session_id"]
-    flags = cookie_flags(header0)
     print(f"   sid={sid}")
     print(f"   access={mask(body['access_token'])}  refresh={mask(rt0)}")
-    print(f"   cookie: HttpOnly={flags['httponly']} Secure={flags['secure']} SameSite={flags['samesite']} Path={flags['path']}")
-    checks.append(("cookie_flags", flags["httponly"] and flags["secure"] and flags["samesite"].lower() == "strict"))
+    print("   refresh 是 256 位随机串（43 字符），不是 JWT")
 
     print("== 2. 首次刷新：旧令牌用掉、签发新一对 ==")
     first = client.post("/api/iam/auth/refresh", cookies={"iam_refresh": rt0})
     assert first.status_code == 200, first.text
     rt1 = refresh_cookie(first)
+    flags = cookie_flags(refresh_header(first))
     print(f"   new access={mask(first.json()['access_token'])}  new refresh={mask(rt1)}")
+    print(f"   cookie: HttpOnly={flags['httponly']} Secure={flags['secure']} SameSite={flags['samesite']} Path={flags['path']}")
     print(f"   sliding expires_at={first.json()['refresh_expires_at']}")
+    checks.append(("cookie_flags", flags["httponly"] and flags["secure"] and flags["samesite"].lower() == "strict"))
     checks.append(("rotate_200", first.status_code == 200 and rt1 != rt0))
 
     print("== 3. 宽限窗口内重复提交同一条旧令牌：返回同一组新令牌 ==")
@@ -108,7 +118,7 @@ def main() -> int:
     checks.append(("grace_same_tokens", same))
 
     print("== 3b. 并发宽限：两个线程同时用同一条旧令牌刷新，返回同一组令牌 ==")
-    _, rt_a, _ = login(client, "demo-concurrent")
+    _, rt_a = login("demo-concurrent")
     results: dict[str, object] = {}
     barrier = threading.Barrier(2)
 

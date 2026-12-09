@@ -1,4 +1,8 @@
-"""测试辅助：登录、发刷新请求、从响应头里取 Cookie。"""
+"""测试辅助：用服务端签发函数建会话、发刷新请求、从响应头里取 Cookie。
+
+登录态不经过任何 HTTP 后门：直接调用 `app.service.issue_session()`（登录工单的对接点）
+在库里建会话，再把刷新令牌按浏览器的方式放进 Cookie。
+"""
 from __future__ import annotations
 
 import uuid
@@ -6,12 +10,15 @@ from dataclasses import dataclass
 
 from fastapi.testclient import TestClient
 
+from app.db import get_sessionmaker
+from app.service import issue_session
+from app.token_logic import iso
+
 COOKIE_NAME = "iam_refresh"
 
 
 @dataclass
 class LoginResult:
-    response: object
     org_id: uuid.UUID
     user_id: uuid.UUID
     access_token: str
@@ -34,32 +41,33 @@ def cookie_value(response) -> str:
 
 
 def login(
-    client: TestClient,
+    client: TestClient | None = None,
     *,
     device_label: str = "pytest-workbench",
     amr: list[str] | None = None,
 ) -> LoginResult:
+    """正向夹具：服务端签发会话 + 刷新令牌，返回测试所需的最小信息。"""
     org_id, user_id = uuid.uuid4(), uuid.uuid4()
-    response = client.post(
-        "/api/iam/auth/dev/login",
-        json={
-            "org_id": str(org_id),
-            "user_id": str(user_id),
-            "device_label": device_label,
-            "amr": amr or ["pwd"],
-        },
-        headers={"user-agent": "pytest/1.0"},
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
+    session = get_sessionmaker()()
+    try:
+        tokens = issue_session(
+            session,
+            org_id=org_id,
+            user_id=user_id,
+            device_label=device_label,
+            ip="198.51.100.10",
+            user_agent="pytest/1.0",
+            amr=amr or ["pwd"],
+        )
+    finally:
+        session.close()
     return LoginResult(
-        response=response,
         org_id=org_id,
         user_id=user_id,
-        access_token=body["access_token"],
-        refresh_token=cookie_value(response),
-        session_id=uuid.UUID(body["session_id"]),
-        refresh_expires_at=body["refresh_expires_at"],
+        access_token=tokens.access_token,
+        refresh_token=tokens.refresh_token,
+        session_id=tokens.session_id,
+        refresh_expires_at=iso(tokens.refresh_expires_at),
     )
 
 

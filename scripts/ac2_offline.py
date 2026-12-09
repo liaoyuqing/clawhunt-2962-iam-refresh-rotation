@@ -46,7 +46,6 @@ create table refresh_tokens (
     used_at text,
     rotated_at text,
     rotated_to text,
-    superseded_used_at text,
     revoked_at text
 );
 create table auth_events (
@@ -152,6 +151,16 @@ def _reject(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime, reason: s
     }
 
 
+def successor_used_at(conn: sqlite3.Connection, row: sqlite3.Row) -> datetime | None:
+    """与 app.service 相同的派生方式：经 rotated_to 找继任令牌的 used_at。"""
+    if row["rotated_to"] is None:
+        return None
+    child = conn.execute(
+        "select used_at from refresh_tokens where id = ?", (row["rotated_to"],)
+    ).fetchone()
+    return parse(child["used_at"]) if child is not None else None
+
+
 def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
     """一次刷新：条件 UPDATE 抢占 -> 输家读三态 -> 重放吊销全家。"""
     digest = hash_token(raw)
@@ -185,12 +194,6 @@ def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
                     iso(now + REFRESH_TTL),
                 ),
             )
-            if row["parent_id"]:  # 继任者开始使用：父令牌从此不再宽限
-                conn.execute(
-                    "update refresh_tokens set superseded_used_at = ?"
-                    " where id = ? and superseded_used_at is null",
-                    (iso(now), row["parent_id"]),
-                )
             payload = {
                 "status": 200,
                 "access_token": "at_" + secrets.token_urlsafe(24),
@@ -206,7 +209,7 @@ def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
     decision = grace_decision(
         used_at=parse(row["used_at"]),
         rotated_at=parse(row["rotated_at"]),
-        superseded_used_at=parse(row["superseded_used_at"]),
+        successor_used_at=successor_used_at(conn, row),
         now=utcnow(),
         grace_seconds=GRACE_SECONDS,
     )
@@ -216,7 +219,7 @@ def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
             return cached
         return _reject(conn, row, utcnow(), "concurrent_without_cached_result")
 
-    reason = "replay_after_successor_used" if row["superseded_used_at"] else "replay_after_grace_window"
+    reason = "replay_after_successor_used" if successor_used_at(conn, row) else "replay_after_grace_window"
     return _reject(conn, row, utcnow(), reason)
 
 
@@ -292,8 +295,9 @@ def main() -> int:
         earlier = conn.execute(
             "select * from refresh_tokens where id = ?", (old["id"],)
         ).fetchone()
-        check("parent superseded_used_at filled after successor use",
-              earlier["superseded_used_at"] is not None)
+        check("successor used_at visible through rotated_to",
+              earlier["rotated_to"] is not None
+              and successor_used_at(conn, earlier) is not None)
 
         # 4c) 继任令牌已被使用：即使仍在 10 秒内，旧令牌也必须按重放 401
         replay = rotate(conn, store, seed["raw"])

@@ -38,7 +38,6 @@ def _libpq_url(url: str) -> str:
 
 def _shared_env() -> None:
     os.environ.setdefault("IAM_ACCESS_TOKEN_SECRET", secrets.token_hex(32))
-    os.environ["IAM_ENABLE_DEV_LOGIN"] = "1"
     os.environ["IAM_REDIS_KEY_PREFIX"] = f"iam2962:t{RUN_ID}:"
     if not os.environ.get("IAM_REDIS_URL"):
         # 没有 Redis 的裸跑/单实例场景才允许内存宽限；默认 redis 的行为由安全用例单独覆盖。

@@ -184,7 +184,7 @@ def test_ac2_memory_backend_single_instance_returns_identical_tokens(
         reset_grace_store()
 
 def test_grace_concurrent_only_before_successor_used(client, db):
-    """继任令牌尚未使用：窗口内重复提交返回同一组令牌，且库中 superseded_used_at 仍为空。"""
+    """继任令牌尚未使用：窗口内重复提交返回同一组令牌，且经 rotated_to 派生仍是未使用。"""
     issued = login(client)
     raw = issued.refresh_token
     first = refresh(client, raw)
@@ -201,7 +201,9 @@ def test_grace_concurrent_only_before_successor_used(client, db):
         select(RefreshToken).where(RefreshToken.token_hash == hash_token(raw))
     )
     assert old.used_at is not None
-    assert old.superseded_used_at is None, "继任令牌未使用，才允许并发宽限"
+    assert db.scalar(
+        select(RefreshToken.used_at).where(RefreshToken.id == old.rotated_to)
+    ) is None, "继任令牌未使用，才允许并发宽限"
 
 
 def test_grace_after_successor_used_is_replay_401(client, db):
@@ -225,7 +227,9 @@ def test_grace_after_successor_used_is_replay_401(client, db):
     old = db.scalar(
         select(RefreshToken).where(RefreshToken.token_hash == hash_token(raw))
     )
-    assert old.superseded_used_at is not None
+    assert db.scalar(
+        select(RefreshToken.used_at).where(RefreshToken.id == old.rotated_to)
+    ) is not None, "继任令牌已使用 -> 旧令牌按重放处理"
     assert old.revoked_at is not None
 
 

@@ -14,21 +14,35 @@ def _parse(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def test_lifecycle_refresh_slides_fourteen_days(client):
-    """每次轮换都把刷新令牌的过期时间往后推 14 天（滑动续期）。"""
+def test_sliding_expiry_extends_last_seen(client, db):
+    """每次轮换都把 last_seen_at 推到现在，expires_at = min(now + 14d, created_at + 30d)。"""
     issued = login(client)
-    first_expiry = _parse(issued.refresh_expires_at)
-    rotated = refresh(client, issued.refresh_token)
-    assert rotated.status_code == 200
-    second_expiry = _parse(rotated.json()["refresh_expires_at"])
-    now = datetime.now(timezone.utc)
-    assert second_expiry >= first_expiry, "滑动续期不允许把过期时间往前推"
-    assert timedelta(days=13, hours=23) <= second_expiry - now <= timedelta(days=14, minutes=1), (
-        "刷新令牌到期时间应始终是「此刻 + 14 天」（受 30 天硬顶约束）"
+    db.rollback()
+    db.expire_all()
+    before = db.get(AuthSession, issued.session_id)
+    before_seen = before.last_seen_at
+    created_at = before.created_at
+    assert before.expires_at == min(
+        before_seen + timedelta(days=14), created_at + timedelta(days=30)
     )
 
+    rotated = refresh(client, issued.refresh_token)
+    assert rotated.status_code == 200
+    now = datetime.now(timezone.utc)
+    second_expiry = _parse(rotated.json()["refresh_expires_at"])
 
-def test_lifecycle_session_hard_cap_at_thirty_days(client, db):
+    db.rollback()
+    db.expire_all()
+    session_row = db.get(AuthSession, issued.session_id)
+    assert session_row.last_seen_at > before_seen, "成功刷新必须把 last_seen_at 推到当前时刻"
+    assert session_row.expires_at == min(
+        session_row.last_seen_at + timedelta(days=14),
+        session_row.created_at + timedelta(days=30),
+    ), "会话到期时间必须取「滑动 14 天」与「硬顶 30 天」的较早者"
+    assert timedelta(days=13, hours=23) <= second_expiry - now <= timedelta(days=14, minutes=1)
+
+
+def test_absolute_30d_cap_rejects_refresh(client, db):
     """会话建立满 30 天后，即使空闲时间没到，刷新也必须被拒并吊销会话。"""
     issued = login(client)
     db.rollback()
@@ -37,9 +51,10 @@ def test_lifecycle_session_hard_cap_at_thirty_days(client, db):
     session_row.expires_at = datetime.now(timezone.utc) + timedelta(days=1)
     db.commit()
 
+    # 刷新令牌本身远未过期，唯一拒绝理由就是 30 天硬顶。
     rejected = refresh(client, issued.refresh_token)
     assert rejected.status_code == 401
-    assert rejected.json()["error"] == "session_expired"
+    assert rejected.json()["error"] == "session_expired", "硬顶到期必须返回 401 session_expired"
 
     db.rollback()
     db.expire_all()

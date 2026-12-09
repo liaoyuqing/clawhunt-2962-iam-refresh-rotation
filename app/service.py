@@ -315,14 +315,15 @@ def _claim(db: Session, row: RefreshToken, now: datetime, new_id: uuid.UUID) -> 
     return claim.rowcount == 1
 
 
-def _mark_successor_used(db: Session, row: RefreshToken, now: datetime) -> None:
-    """本令牌被使用 → 父令牌的继任者已经用过；父令牌此后只能按重放处理。"""
-    if row.parent_id is None:
-        return
-    db.execute(
-        update(RefreshToken)
-        .where(RefreshToken.id == row.parent_id, RefreshToken.superseded_used_at.is_(None))
-        .values(superseded_used_at=now, updated_at=now)
+def _successor_used_at(db: Session, row: RefreshToken) -> datetime | None:
+    """按 rotated_to 实时派生「继任令牌是否已被使用」：表里不存这一列。
+
+    查的是列而不是 ORM 实体，避免本会话 identity map 里的旧值影响判定。
+    """
+    if row.rotated_to is None:
+        return None
+    return db.scalar(
+        select(RefreshToken.used_at).where(RefreshToken.id == row.rotated_to)
     )
 
 
@@ -335,11 +336,12 @@ def _rotation_lost(
     fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
     fresh_session = db.get(AuthSession, fresh.session_id) if fresh else None
     source = fresh or row
+    successor_used_at = _successor_used_at(db, source)
     tristate = (
         grace_decision(
             used_at=source.used_at,
             rotated_at=source.rotated_at,
-            superseded_used_at=source.superseded_used_at,
+            successor_used_at=successor_used_at,
             now=now,
             grace_seconds=get_settings().refresh_grace_seconds,
         )
@@ -353,7 +355,7 @@ def _rotation_lost(
                 db, store, key, cached, token_hash=digest,
                 ip=ip, user_agent=user_agent, now=now,
             )
-    reason = "replay_after_successor_used" if source.superseded_used_at else "lost_rotation_race"
+    reason = "replay_after_successor_used" if successor_used_at else "lost_rotation_race"
     return _reuse(
         db, token_hash=digest, org_id=source.org_id, session_id=source.session_id,
         family_id=source.family_id,
@@ -400,11 +402,12 @@ def rotate_refresh(
 
     session_row = db.get(AuthSession, row.session_id)
     used = row.used_at is not None
+    successor_used_at = _successor_used_at(db, row) if used else None
     grace_window_open = used and (
         grace_decision(
             used_at=row.used_at,
             rotated_at=row.rotated_at,
-            superseded_used_at=row.superseded_used_at,
+            successor_used_at=successor_used_at,
             now=now,
             grace_seconds=settings.refresh_grace_seconds,
         )
@@ -513,7 +516,7 @@ def rotate_refresh(
             now=now,
             reason=(
                 "replay_after_successor_used"
-                if row.superseded_used_at is not None
+                if successor_used_at is not None
                 else "replay_after_grace_window"
             ),
         )
@@ -553,8 +556,6 @@ def rotate_refresh(
                 user_agent=user_agent,
                 now=now,
             )
-        _mark_successor_used(db, row, now)
-
         if session_row is None:  # 会话在判定后被删掉：按已吊销处理
             db.rollback()
             return RefreshResult(

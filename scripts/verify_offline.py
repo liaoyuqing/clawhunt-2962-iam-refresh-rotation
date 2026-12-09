@@ -167,7 +167,7 @@ def main() -> int:
         isinstance(
             _raised_by(
                 lambda: grace_decision(
-                    used_at=None, rotated_at=None, superseded_used_at=None,
+                    used_at=None, rotated_at=None, successor_used_at=None,
                     now=now, grace_seconds=10,
                 )
             ),
@@ -177,36 +177,36 @@ def main() -> int:
     check(
         "used token, successor unused, 3s ago -> concurrent",
         grace_decision(used_at=now - timedelta(seconds=3), rotated_at=now - timedelta(seconds=3),
-                       superseded_used_at=None, now=now, grace_seconds=10)
+                       successor_used_at=None, now=now, grace_seconds=10)
         is GraceDecision.CONCURRENT,
     )
     check(
         "used token, successor unused, exactly 10s -> concurrent",
         grace_decision(used_at=now - timedelta(seconds=10), rotated_at=now - timedelta(seconds=10),
-                       superseded_used_at=None, now=now, grace_seconds=10)
+                       successor_used_at=None, now=now, grace_seconds=10)
         is GraceDecision.CONCURRENT,
     )
     check(
         "used token, successor unused, 10.5s ago -> replay",
         grace_decision(used_at=now - timedelta(seconds=10.5), rotated_at=now - timedelta(seconds=10.5),
-                       superseded_used_at=None, now=now, grace_seconds=10)
+                       successor_used_at=None, now=now, grace_seconds=10)
         is GraceDecision.REPLAY,
     )
     check(
         "used token without rotation timestamp -> replay",
-        grace_decision(used_at=now, rotated_at=None, superseded_used_at=None,
+        grace_decision(used_at=now, rotated_at=None, successor_used_at=None,
                        now=now, grace_seconds=10) is GraceDecision.REPLAY,
     )
     check(
         "successor already used, 1s ago -> replay (grace does not apply)",
         grace_decision(used_at=now - timedelta(seconds=1), rotated_at=now - timedelta(seconds=1),
-                       superseded_used_at=now - timedelta(seconds=0.5),
+                       successor_used_at=now - timedelta(seconds=0.5),
                        now=now, grace_seconds=10) is GraceDecision.REPLAY,
     )
     check(
         "successor already used long ago -> replay",
         grace_decision(used_at=now - timedelta(days=2), rotated_at=now - timedelta(days=2),
-                       superseded_used_at=now - timedelta(days=2),
+                       successor_used_at=now - timedelta(days=2),
                        now=now, grace_seconds=10) is GraceDecision.REPLAY,
     )
 
