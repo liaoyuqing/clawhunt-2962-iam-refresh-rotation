@@ -56,6 +56,13 @@ def token_entropy_bytes(token: str) -> int:
     return len(base64.urlsafe_b64decode(token + padding))
 
 
+def client_fingerprint(ip: str | None, user_agent: str | None) -> str:
+    """请求来源指纹：IP 参与哈希但不落库，UA 先哈希再拼接，最终只存 32 位十六进制。"""
+    ua_hash = hashlib.sha256((user_agent or "").encode("utf-8")).hexdigest()[:16]
+    material = f"{ip or ''}|{ua_hash}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
 def token_ref(token_hash: str) -> str:
     """审计事件里引用令牌的唯一方式：只暴露摘要前 8 位，永不出现原文。"""
     return "hash8:" + token_hash[:8]
@@ -75,12 +82,14 @@ def grace_decision(
     successor_used_at: datetime | None,
     now: datetime,
     grace_seconds: float,
+    same_client: bool = True,
 ) -> GraceDecision:
     """宽限判定，分支顺序即安全优先级，顺序不可交换：
 
     1) 继任令牌已被使用 -> REPLAY（旧令牌立即算重放，10 秒窗口不再豁免）；
-    2) 已用过且距轮换不超过宽限秒数 -> CONCURRENT（返回当时那组令牌）；
-    3) 其余（超出窗口 / 没有轮换时间戳）-> REPLAY。
+    2) 请求来源指纹与首次轮换不一致 -> REPLAY（偷到旧令牌也不能复用结果）；
+    3) 已用过且距轮换不超过宽限秒数 -> CONCURRENT（返回当时那组令牌）；
+    4) 其余（超出窗口 / 没有轮换时间戳）-> REPLAY。
 
     successor_used_at 不是表里的列，由调用方按 rotated_to 实时派生；本函数只处理
     「已用过」的令牌，从未使用过的令牌由 decide_refresh 直接放行轮换。
@@ -91,7 +100,10 @@ def grace_decision(
         raise ValueError("grace_decision applies only to used refresh tokens")
     if rotated_at is None:
         return GraceDecision.REPLAY
-    if (now - rotated_at).total_seconds() <= grace_seconds:
+    if not same_client:
+        return GraceDecision.REPLAY
+    delta = (now - rotated_at).total_seconds()
+    if 0 <= delta <= grace_seconds:
         return GraceDecision.CONCURRENT
     return GraceDecision.REPLAY
 

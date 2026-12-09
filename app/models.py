@@ -116,6 +116,7 @@ class RefreshToken(Base):
         nullable=True,
     )
     rotated_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    claim_fp: Mapped[str | None] = mapped_column(String(32), nullable=True)
     issued_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )

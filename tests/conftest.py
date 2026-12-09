@@ -57,7 +57,7 @@ def pytest_configure(config):
     if LITE:
         print(
             "\n[conftest] IAM_TEST_DATABASE_URL is not set: falling back to a temporary SQLite "
-            "database; PostgreSQL-only tests are skipped (set it to run all 25).\n",
+            "database; PostgreSQL-only tests are skipped (set it to run all 31).\n",
             flush=True,
         )
 

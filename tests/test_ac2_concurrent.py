@@ -137,6 +137,80 @@ def test_ac2_grace_window_expiry_turns_duplicate_into_replay(client, db, monkeyp
         reset_settings_cache()
 
 
+def test_grace_requires_same_client_fingerprint(client, db):
+    """换 UA 后重放旧令牌：指纹不同 -> 401，family 与会话全吊销。"""
+    issued = login(client)
+    first = client.post(
+        "/api/iam/auth/refresh",
+        cookies={"iam_refresh": issued.refresh_token},
+        headers={"user-agent": "pytest-client-A"},
+    )
+    assert first.status_code == 200, first.text
+
+    replay = client.post(
+        "/api/iam/auth/refresh",
+        cookies={"iam_refresh": issued.refresh_token},
+        headers={"user-agent": "pytest-client-B"},
+    )
+    assert replay.status_code == 401, replay.text
+    assert replay.json()["error"] == "refresh_reuse_detected"
+    assert replay.json()["family_revoked"] is True
+
+    db.expire_all()
+    old = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(issued.refresh_token))
+    )
+    family = list(db.scalars(select(RefreshToken).where(RefreshToken.family_id == old.family_id)))
+    assert family and all(row.revoked_at is not None for row in family)
+
+
+def test_grace_same_fingerprint_returns_same_tokens(client, db):
+    """同一 UA/IP 在窗口内重复提交：200，且拿到同一组令牌。"""
+    issued = login(client)
+    headers = {"user-agent": "pytest-client-A"}
+    first = client.post(
+        "/api/iam/auth/refresh",
+        cookies={"iam_refresh": issued.refresh_token},
+        headers=headers,
+    )
+    duplicate = client.post(
+        "/api/iam/auth/refresh",
+        cookies={"iam_refresh": issued.refresh_token},
+        headers=headers,
+    )
+    assert first.status_code == duplicate.status_code == 200, duplicate.text
+    assert duplicate.json()["access_token"] == first.json()["access_token"]
+    assert cookie_value(duplicate) == cookie_value(first)
+
+
+def test_grace_after_rotated_at_window_is_replay(client, db, monkeypatch):
+    """同一指纹但距 rotated_at 超过宽限秒数：仍按重放 401。"""
+    monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "0.2")
+    reset_settings_cache()
+    try:
+        issued = login(client)
+        headers = {"user-agent": "pytest-client-A"}
+        first = client.post(
+            "/api/iam/auth/refresh",
+            cookies={"iam_refresh": issued.refresh_token},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        rotated = cookie_value(first)
+        time.sleep(0.4)
+        replay = client.post(
+            "/api/iam/auth/refresh",
+            cookies={"iam_refresh": issued.refresh_token},
+            headers=headers,
+        )
+        assert replay.status_code == 401, replay.text
+        assert replay.json()["family_revoked"] is True
+        assert refresh(client, rotated).status_code == 401
+    finally:
+        monkeypatch.undo()
+        reset_settings_cache()
+
+
 @pytest.mark.skipif(
     not os.environ.get("IAM_TEST_DATABASE_URL"),
     reason="requires PostgreSQL: cross-connection row locking",

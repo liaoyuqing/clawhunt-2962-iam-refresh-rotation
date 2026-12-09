@@ -26,6 +26,7 @@ from .token_logic import (
     RefreshState,
     absolute_session_expiry,
     capped_expiry,
+    client_fingerprint,
     clear_refresh_cookie_spec,
     decide_refresh,
     grace_decision,
@@ -301,16 +302,21 @@ def _reuse(
     )
 
 
-def _claim(db: Session, row: RefreshToken, now: datetime, new_id: uuid.UUID) -> bool:
+def _claim(
+    db: Session, row: RefreshToken, now: datetime, new_id: uuid.UUID, claim_fp: str
+) -> bool:
     """原子抢占轮换权：条件更新只有 used_at 仍为空的那一个请求能成功。
 
-    同一语句写入 used_at / rotated_to / rotated_at，RETURNING 有行即首次轮换；
+    同一语句写入 used_at / rotated_to / rotated_at / claim_fp，RETURNING 有行即首次轮换；
     无返回行说明令牌已被用过，交给三态判定区分「并发重复」与「重放」。
     """
     claim = db.execute(
         update(RefreshToken)
         .where(RefreshToken.id == row.id, RefreshToken.used_at.is_(None))
-        .values(used_at=now, rotated_to=new_id, rotated_at=now, updated_at=now)
+        .values(
+            used_at=now, rotated_to=new_id, rotated_at=now,
+            claim_fp=claim_fp, updated_at=now,
+        )
         .returning(RefreshToken.id)
     )
     return claim.first() is not None
@@ -338,6 +344,9 @@ def _rotation_lost(
     fresh_session = db.get(AuthSession, fresh.session_id) if fresh else None
     source = fresh or row
     successor_used_at = _successor_used_at(db, source)
+    same_client = bool(
+        source.claim_fp and source.claim_fp == client_fingerprint(ip, user_agent)
+    )
     tristate = (
         grace_decision(
             used_at=source.used_at,
@@ -345,6 +354,7 @@ def _rotation_lost(
             successor_used_at=successor_used_at,
             now=now,
             grace_seconds=get_settings().refresh_grace_seconds,
+            same_client=same_client,
         )
         if source.used_at is not None
         else GraceDecision.REPLAY
@@ -356,7 +366,11 @@ def _rotation_lost(
                 db, store, key, cached, token_hash=digest,
                 ip=ip, user_agent=user_agent, now=now,
             )
-    reason = "replay_after_successor_used" if successor_used_at else "lost_rotation_race"
+    reason = (
+        "replay_after_successor_used"
+        if successor_used_at
+        else ("grace_client_mismatch" if not same_client else "lost_rotation_race")
+    )
     return _reuse(
         db, token_hash=digest, org_id=source.org_id, session_id=source.session_id,
         family_id=source.family_id,
@@ -377,6 +391,7 @@ def rotate_refresh(
     settings = get_settings()
     store = get_grace_store()
     now = now or utcnow()
+    request_fp = client_fingerprint(ip, user_agent)
     digest = hash_token(raw_token)
     key = grace_key(settings.redis_key_prefix, digest)
 
@@ -404,6 +419,7 @@ def rotate_refresh(
     session_row = db.get(AuthSession, row.session_id)
     used = row.used_at is not None
     successor_used_at = _successor_used_at(db, row) if used else None
+    same_client = bool(used and row.claim_fp and row.claim_fp == request_fp)
     grace_window_open = used and (
         grace_decision(
             used_at=row.used_at,
@@ -411,6 +427,7 @@ def rotate_refresh(
             successor_used_at=successor_used_at,
             now=now,
             grace_seconds=settings.refresh_grace_seconds,
+            same_client=same_client,
         )
         is GraceDecision.CONCURRENT
     )
@@ -546,7 +563,7 @@ def rotate_refresh(
     lock = store.acquire_lock(lock_key(settings.redis_key_prefix, digest), LOCK_TTL_MS)
     new_id = uuid.uuid4()
     try:
-        if not _claim(db, row, now, new_id):
+        if not _claim(db, row, now, new_id, request_fp):
             return _rotation_lost(
                 db,
                 store,
