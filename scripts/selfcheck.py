@@ -1,0 +1,52 @@
+"""一键自检：pytest → 离线自检 → 离线 AC2 → 端到端 demo，逐项打印状态。
+
+只用标准库；全部子进程都以仓库根目录为工作目录，不依赖外部数据库/Redis
+（测试与 demo 在缺环境变量时自动使用临时 SQLite + 进程内宽限后端）。
+任一步骤失败即以非 0 退出；全过末行固定为 SELFCHECK PASS 4/4。
+"""
+from __future__ import annotations
+
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PY = sys.executable
+
+STEPS = [
+    ("pytest", [PY, "-m", "pytest", "-q"], "passed"),
+    ("verify_offline", [PY, "scripts/verify_offline.py"], "RESULT: PASS"),
+    ("ac2_offline", [PY, "scripts/ac2_offline.py"], "RESULT: PASS"),
+    ("demo_flow", [PY, "scripts/demo_flow.py"], "DEMO OK"),
+]
+
+
+def main() -> int:
+    passed = 0
+    for index, (name, command, marker) in enumerate(STEPS, start=1):
+        proc = subprocess.run(
+            command,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        output = (proc.stdout or "") + (proc.stderr or "")
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        tail = next((line for line in reversed(lines) if marker in line), lines[-1] if lines else "")
+        ok = proc.returncode == 0 and marker in output
+        if ok:
+            passed += 1
+        state = "PASS" if ok else "FAIL"
+        print(f"[{index}/4] {name:<14} {state}  exit={proc.returncode}  {tail[:100]}")
+        if not ok:
+            for line in lines[-12:]:
+                print("   | " + line)
+    state = "PASS" if passed == len(STEPS) else "FAIL"
+    print(f"SELFCHECK {state} {passed}/{len(STEPS)}")
+    return 0 if passed == len(STEPS) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -28,6 +28,7 @@ alembic/versions/0001_auth_sessions_refresh_tokens.py   建表迁移（含索引
 scripts/verify_offline.py   纯标准库离线自检（不连库，43 项）
 scripts/ac2_offline.py      纯标准库离线复现 AC2：8 线程同令牌并发只得到一组结果
 scripts/demo_flow.py        端到端演示（无环境变量时自动用临时 SQLite）
+scripts/selfcheck.py            一键自检：pytest + 离线自检 + 离线 AC2 + demo
 scripts/check_body_snippets.py  校验交付正文代码块是否为仓库连续行原文
 tests/                      pytest，按 AC 编号组织
 ```
@@ -137,6 +138,23 @@ lifespan 阶段直接抛 `GraceBackendError`（错误信息点名 `redis` 与修
 测试会对整个 schema 的每一行做序列化扫描（PG 用 `to_jsonb`，SQLite 用 `sqlite_master` 遍历），
 在「并发宽限 + 重放」都发生之后再扫一遍，断言令牌原文 0 命中。
 
+## 60 秒复现
+
+```bash
+git clone https://github.com/liaoyuqing/clawhunt-2962-iam-refresh-rotation
+cd clawhunt-2962-iam-refresh-rotation
+pip install -r requirements.txt
+python -m pytest -q
+# 19 passed, 3 skipped in 3.17s
+python scripts/ac2_offline.py
+# RESULT: PASS concurrent=8 distinct_pairs=1 replay=401
+python scripts/verify_offline.py
+# RESULT: PASS (43/43 checks)
+python scripts/selfcheck.py
+# SELFCHECK PASS 4/4
+```
+
+以上四条命令互不依赖数据库/Redis（测试与 demo 自动使用临时 SQLite 与进程内宽限后端）。
 ## 运行方法
 
 ```bash
