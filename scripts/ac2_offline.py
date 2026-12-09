@@ -5,7 +5,7 @@
 任何 Web 框架：app.token_logic 本身零第三方依赖，判定函数与线上实现是同一份。
 内存宽限库等价于线上 IAM_GRACE_BACKEND=memory 的单实例部署。
 
-末行固定输出：RESULT: PASS concurrent=8 distinct_pairs=1 replay=401
+末行固定输出：RESULT: PASS concurrent=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.token_logic import grace_decision, hash_token  # noqa: E402  (stdlib-only)
+from app.token_logic import GraceDecision, grace_decision, hash_token  # noqa: E402  (stdlib-only)
 
 GRACE_SECONDS = 10.0
 REFRESH_TTL = timedelta(days=14)
@@ -153,7 +153,7 @@ def _reject(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime, reason: s
 
 
 def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
-    """一次刷新：条件 UPDATE 抢占 → 输家读三态 → 重放吊销全家。"""
+    """一次刷新：条件 UPDATE 抢占 -> 输家读三态 -> 重放吊销全家。"""
     digest = hash_token(raw)
     key = "iam2962:grace:" + digest
     now = utcnow()
@@ -164,14 +164,7 @@ def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
         return {"status": 401, "error": "invalid_refresh_token", "refresh_token": None,
                 "access_token": None}
 
-    state = grace_decision(
-        used_at=parse(row["used_at"]),
-        rotated_at=parse(row["rotated_at"]),
-        superseded_used_at=parse(row["superseded_used_at"]),
-        now=now,
-        grace_seconds=GRACE_SECONDS,
-    )
-    if state == "fresh":
+    if row["used_at"] is None:  # 从未使用：抢占轮换权
         new_id, new_raw = str(uuid.uuid4()), new_refresh_token()
         claimed = conn.execute(
             "update refresh_tokens set used_at = ?, rotated_at = ?, rotated_to = ?"
@@ -206,28 +199,28 @@ def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
             }
             store.put(key, payload, GRACE_SECONDS)
             return payload
-        row = conn.execute(
+        row = conn.execute(  # 抢占失败：重新读取赢家写下的状态
             "select * from refresh_tokens where token_hash = ?", (digest,)
         ).fetchone()
-        state = grace_decision(
-            used_at=parse(row["used_at"]),
-            rotated_at=parse(row["rotated_at"]),
-            superseded_used_at=parse(row["superseded_used_at"]),
-            now=utcnow(),
-            grace_seconds=GRACE_SECONDS,
-        )
 
-    if state == "duplicate":
+    decision = grace_decision(
+        used_at=parse(row["used_at"]),
+        rotated_at=parse(row["rotated_at"]),
+        superseded_used_at=parse(row["superseded_used_at"]),
+        now=utcnow(),
+        grace_seconds=GRACE_SECONDS,
+    )
+    if decision is GraceDecision.CONCURRENT:
         cached = store.wait(key, CACHE_WAIT_SECONDS)
         if cached is not None:
             return cached
-        return _reject(conn, row, utcnow(), "duplicate_without_cached_result")
+        return _reject(conn, row, utcnow(), "concurrent_without_cached_result")
 
     reason = "replay_after_successor_used" if row["superseded_used_at"] else "replay_after_grace_window"
     return _reject(conn, row, utcnow(), reason)
 
 
-def _check_concurrent(path: str, seed: dict) -> list[dict]:
+def _check_concurrent(path: str, seed: dict) -> tuple[list[dict], MemoryGraceStore]:
     store = MemoryGraceStore()
     barrier = threading.Barrier(CONCURRENCY)
     results: list[dict | None] = [None] * CONCURRENCY
@@ -245,7 +238,7 @@ def _check_concurrent(path: str, seed: dict) -> list[dict]:
         thread.start()
     for thread in threads:
         thread.join(timeout=30)
-    return [r for r in results if r is not None]
+    return [r for r in results if r is not None], store
 
 
 def main() -> int:
@@ -259,7 +252,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ac2-offline-") as tmp:
         path = str(Path(tmp) / "ac2.sqlite3")
         seed = bootstrap(path)
-        responses = _check_concurrent(path, seed)
+        responses, store = _check_concurrent(path, seed)
         ok_count = sum(1 for r in responses if r["status"] == 200)
         check(f"concurrent requests returned 200: {ok_count}/{CONCURRENCY}",
               len(responses) == CONCURRENCY and all(r["status"] == 200 for r in responses))
@@ -281,7 +274,17 @@ def main() -> int:
         new_raw = next(r["refresh_token"] for r in responses if r["refresh_token"])
         assert hash_token(new_raw) == successor["token_hash"], "返回的令牌必须就是入库那枚"
 
-        store = MemoryGraceStore()
+        # 4a) 继任令牌尚未使用：窗口内回放旧令牌仍按并发重复处理（200，同一组令牌）
+        before_use = rotate(conn, store, seed["raw"])
+        before_line = f'replay before successor use: {before_use["status"]}'
+        check(before_line, before_use["status"] == 200)
+        check(
+            "replay before use returns the same token pair",
+            (before_use["access_token"], before_use["refresh_token"])
+            == (responses[0]["access_token"], responses[0]["refresh_token"]),
+        )
+
+        # 4b) 用掉继任令牌：父令牌的宽限资格在这一刻作废
         rotated_again = rotate(conn, store, new_raw)
         successor_status = rotated_again["status"]
         check(f"successor first use: {successor_status} (expected 200)",
@@ -292,6 +295,7 @@ def main() -> int:
         check("parent superseded_used_at filled after successor use",
               earlier["superseded_used_at"] is not None)
 
+        # 4c) 继任令牌已被使用：即使仍在 10 秒内，旧令牌也必须按重放 401
         replay = rotate(conn, store, seed["raw"])
         replay_line = f'replay after successor use: {replay["status"]} {replay.get("error")}'
         check(replay_line,
@@ -315,7 +319,10 @@ def main() -> int:
     if failures:
         print(f"RESULT: FAIL failed={len(failures)}")
         return 1
-    print(f"RESULT: PASS concurrent={CONCURRENCY} distinct_pairs=1 replay=401")
+    print(
+        f"RESULT: PASS concurrent={CONCURRENCY} distinct_pairs=1"
+        " replay_before_use=200 replay_after_use=401"
+    )
     return 0
 
 

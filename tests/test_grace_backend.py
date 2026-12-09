@@ -6,7 +6,7 @@ import logging
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import reset_settings_cache
+from app.config import SettingsError, reset_settings_cache
 from app.grace import GraceBackendError, get_grace_store, reset_grace_store
 from app.main import app
 
@@ -18,7 +18,7 @@ def test_safety_default_redis_backend_without_redis_fails_startup(monkeypatch):
     reset_settings_cache()
     reset_grace_store()
     try:
-        with pytest.raises(GraceBackendError) as excinfo:
+        with pytest.raises((GraceBackendError, SettingsError)) as excinfo:
             with TestClient(app):
                 pass
         message = str(excinfo.value)

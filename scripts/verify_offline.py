@@ -25,6 +25,7 @@ from app.token_logic import (  # noqa: E402
     OUTCOME_SESSION_REVOKED,
     OUTCOME_UNKNOWN,
     REFRESH_TOKEN_LENGTH,
+    GraceDecision,
     RefreshState,
     absolute_session_expiry,
     capped_expiry,
@@ -42,6 +43,15 @@ from app.token_logic import (  # noqa: E402
 )
 
 CHECKS: list[tuple[str, bool]] = []
+
+
+def _raised_by(fn):
+    """执行 fn，返回它抛出的异常（没有抛出则返回 None）。"""
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001 - 这里就是要观察任意异常类型
+        return exc
+    return None
 
 
 def check(name: str, ok: bool) -> None:
@@ -153,41 +163,51 @@ def main() -> int:
     check("token_ref is hash8 prefix", ref == "hash8:" + digest[:8])
     check("token_ref never carries the full digest", digest not in ref and len(ref) == 14)
     check(
-        "unused token -> fresh",
-        grace_decision(used_at=None, rotated_at=None, superseded_used_at=None,
-                       now=now, grace_seconds=10) == "fresh",
+        "grace decision only applies to used tokens",
+        isinstance(
+            _raised_by(
+                lambda: grace_decision(
+                    used_at=None, rotated_at=None, superseded_used_at=None,
+                    now=now, grace_seconds=10,
+                )
+            ),
+            ValueError,
+        ),
     )
     check(
-        "used token, successor unused, 3s ago -> duplicate",
+        "used token, successor unused, 3s ago -> concurrent",
         grace_decision(used_at=now - timedelta(seconds=3), rotated_at=now - timedelta(seconds=3),
-                       superseded_used_at=None, now=now, grace_seconds=10) == "duplicate",
+                       superseded_used_at=None, now=now, grace_seconds=10)
+        is GraceDecision.CONCURRENT,
     )
     check(
-        "used token, successor unused, exactly 10s -> duplicate",
+        "used token, successor unused, exactly 10s -> concurrent",
         grace_decision(used_at=now - timedelta(seconds=10), rotated_at=now - timedelta(seconds=10),
-                       superseded_used_at=None, now=now, grace_seconds=10) == "duplicate",
+                       superseded_used_at=None, now=now, grace_seconds=10)
+        is GraceDecision.CONCURRENT,
     )
     check(
         "used token, successor unused, 10.5s ago -> replay",
         grace_decision(used_at=now - timedelta(seconds=10.5), rotated_at=now - timedelta(seconds=10.5),
-                       superseded_used_at=None, now=now, grace_seconds=10) == "replay",
+                       superseded_used_at=None, now=now, grace_seconds=10)
+        is GraceDecision.REPLAY,
     )
     check(
         "used token without rotation timestamp -> replay",
         grace_decision(used_at=now, rotated_at=None, superseded_used_at=None,
-                       now=now, grace_seconds=10) == "replay",
+                       now=now, grace_seconds=10) is GraceDecision.REPLAY,
     )
     check(
         "successor already used, 1s ago -> replay (grace does not apply)",
         grace_decision(used_at=now - timedelta(seconds=1), rotated_at=now - timedelta(seconds=1),
                        superseded_used_at=now - timedelta(seconds=0.5),
-                       now=now, grace_seconds=10) == "replay",
+                       now=now, grace_seconds=10) is GraceDecision.REPLAY,
     )
     check(
         "successor already used long ago -> replay",
         grace_decision(used_at=now - timedelta(days=2), rotated_at=now - timedelta(days=2),
                        superseded_used_at=now - timedelta(days=2),
-                       now=now, grace_seconds=10) == "replay",
+                       now=now, grace_seconds=10) is GraceDecision.REPLAY,
     )
 
     failures = [name for name, ok in CHECKS if not ok]

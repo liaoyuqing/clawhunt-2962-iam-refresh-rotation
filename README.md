@@ -145,16 +145,18 @@ git clone https://github.com/liaoyuqing/clawhunt-2962-iam-refresh-rotation
 cd clawhunt-2962-iam-refresh-rotation
 pip install -r requirements.txt
 python -m pytest -q
-# 19 passed, 3 skipped in 3.17s
+# 判据是 EXIT 0 与 0 failed（条数随 commit 变化，本正文对应 commit 的实测见下）
 python scripts/ac2_offline.py
-# RESULT: PASS concurrent=8 distinct_pairs=1 replay=401
+# RESULT: PASS concurrent=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
 python scripts/verify_offline.py
 # RESULT: PASS (43/43 checks)
+python scripts/env_only_check.py
+# RESULT: PASS env_only=1 hardcoded=0
 python scripts/selfcheck.py
-# SELFCHECK PASS 4/4
+# SELFCHECK PASS 5/5
 ```
 
-以上四条命令互不依赖数据库/Redis（测试与 demo 自动使用临时 SQLite 与进程内宽限后端）。
+以上命令互不依赖外部数据库/Redis（测试与 demo 自动使用临时 SQLite 与进程内宽限后端；env_only_check 用空环境断言启动拒绝）。
 ## 运行方法
 
 ```bash
@@ -173,14 +175,14 @@ uvicorn app.main:app --port 8000
 # 5) 离线自检（不连库，纯标准库，43 项；含「导入 token_logic 后 sys.modules 无 fastapi」）
 python scripts/verify_offline.py
 
-# 5b) 离线复现 AC2（纯标准库，8 线程；末行 RESULT: PASS concurrent=8 distinct_pairs=1 replay=401）
+# 5b) 离线复现 AC2（纯标准库，8 线程；末行 RESULT: PASS concurrent=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401）
 python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 19 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 22 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 22 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 25 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK

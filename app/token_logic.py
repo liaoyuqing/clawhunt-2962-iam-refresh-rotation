@@ -17,6 +17,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 
 REFRESH_TOKEN_BYTES = 32
 REFRESH_TOKEN_LENGTH = 43  # base64url(32 bytes) 去掉填充后的长度
@@ -60,6 +61,13 @@ def token_ref(token_hash: str) -> str:
     return "hash8:" + token_hash[:8]
 
 
+class GraceDecision(str, Enum):
+    """已用刷新令牌的两种结局：并发重复（可复用同一组令牌）或重放（吊销全家）。"""
+
+    CONCURRENT = "concurrent"
+    REPLAY = "replay"
+
+
 def grace_decision(
     *,
     used_at: datetime | None,
@@ -67,19 +75,24 @@ def grace_decision(
     superseded_used_at: datetime | None,
     now: datetime,
     grace_seconds: float,
-) -> str:
-    """三态判定：fresh（从未使用）/ duplicate（并发的重复提交）/ replay（重放）。
+) -> GraceDecision:
+    """宽限判定，分支顺序即安全优先级，顺序不可交换：
 
-    duplicate 必须同时满足：本令牌已轮换、继任令牌从未被使用、距轮换不超过宽限秒数。
-    继任令牌一旦被使用，旧令牌的任何提交都是重放，与是否还在 10 秒内无关。
+    1) 继任令牌已被使用 -> REPLAY（旧令牌立即算重放，10 秒窗口不再豁免）；
+    2) 已用过且距轮换不超过宽限秒数 -> CONCURRENT（返回当时那组令牌）；
+    3) 其余（超出窗口 / 没有轮换时间戳）-> REPLAY。
+
+    本函数只处理「已用过」的令牌；从未使用过的令牌由 decide_refresh 直接放行轮换。
     """
+    if superseded_used_at is not None:
+        return GraceDecision.REPLAY
     if used_at is None:
-        return "fresh"
-    if rotated_at is None or superseded_used_at is not None:
-        return "replay"
+        raise ValueError("grace_decision applies only to used refresh tokens")
+    if rotated_at is None:
+        return GraceDecision.REPLAY
     if (now - rotated_at).total_seconds() <= grace_seconds:
-        return "duplicate"
-    return "replay"
+        return GraceDecision.CONCURRENT
+    return GraceDecision.REPLAY
 
 
 def sliding_expiry(now: datetime, ttl_seconds: int) -> datetime:

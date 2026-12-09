@@ -22,6 +22,7 @@ from .token_logic import (
     OUTCOME_SESSION_EXPIRED,
     OUTCOME_SESSION_REVOKED,
     CookieSpec,
+    GraceDecision,
     RefreshState,
     absolute_session_expiry,
     capped_expiry,
@@ -334,14 +335,18 @@ def _rotation_lost(
     fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
     fresh_session = db.get(AuthSession, fresh.session_id) if fresh else None
     source = fresh or row
-    tristate = grace_decision(
-        used_at=source.used_at,
-        rotated_at=source.rotated_at,
-        superseded_used_at=source.superseded_used_at,
-        now=now,
-        grace_seconds=get_settings().refresh_grace_seconds,
+    tristate = (
+        grace_decision(
+            used_at=source.used_at,
+            rotated_at=source.rotated_at,
+            superseded_used_at=source.superseded_used_at,
+            now=now,
+            grace_seconds=get_settings().refresh_grace_seconds,
+        )
+        if source.used_at is not None
+        else GraceDecision.REPLAY
     )
-    if tristate == "duplicate":
+    if tristate is GraceDecision.CONCURRENT:
         cached = _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
         if cached and cached.get("refresh_token"):
             return _grace_response(
@@ -395,14 +400,16 @@ def rotate_refresh(
 
     session_row = db.get(AuthSession, row.session_id)
     used = row.used_at is not None
-    tristate = grace_decision(
-        used_at=row.used_at,
-        rotated_at=row.rotated_at,
-        superseded_used_at=row.superseded_used_at,
-        now=now,
-        grace_seconds=settings.refresh_grace_seconds,
+    grace_window_open = used and (
+        grace_decision(
+            used_at=row.used_at,
+            rotated_at=row.rotated_at,
+            superseded_used_at=row.superseded_used_at,
+            now=now,
+            grace_seconds=settings.refresh_grace_seconds,
+        )
+        is GraceDecision.CONCURRENT
     )
-    grace_window_open = tristate == "duplicate"
     state = RefreshState(
         found=True,
         revoked=row.revoked_at is not None,

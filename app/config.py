@@ -6,14 +6,14 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 
-class ConfigError(RuntimeError):
-    """必需的环境变量缺失或格式错误。"""
+class SettingsError(RuntimeError):
+    """必需的环境变量缺失或格式错误；启动即抛出，绝不回退到内置默认值。"""
 
 
 def _env(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
-        raise ConfigError(f"missing required environment variable: {name}")
+        raise SettingsError(f"missing required env: {name}")
     return value
 
 
@@ -24,7 +24,7 @@ def _env_int(name: str, default: int) -> int:
     try:
         return int(raw)
     except ValueError as exc:
-        raise ConfigError(f"{name} must be an integer, got: {raw!r}") from exc
+        raise SettingsError(f"{name} must be an integer, got: {raw!r}") from exc
 
 
 def _env_float(name: str, default: float) -> float:
@@ -34,7 +34,7 @@ def _env_float(name: str, default: float) -> float:
     try:
         return float(raw)
     except ValueError as exc:
-        raise ConfigError(f"{name} must be a number, got: {raw!r}") from exc
+        raise SettingsError(f"{name} must be a number, got: {raw!r}") from exc
 
 
 @dataclass(frozen=True)
@@ -56,12 +56,12 @@ class Settings:
 def get_settings() -> Settings:
     grace_backend = (os.environ.get("IAM_GRACE_BACKEND") or "redis").strip().lower()
     if grace_backend not in ("redis", "memory"):
-        raise ConfigError(
+        raise SettingsError(
             f"IAM_GRACE_BACKEND must be 'redis' or 'memory', got: {grace_backend!r}"
         )
     return Settings(
         database_url=_env("IAM_DATABASE_URL"),
-        redis_url=(os.environ.get("IAM_REDIS_URL") or "").strip() or None,
+        redis_url=_redis_url(grace_backend),
         access_token_secret=_env("IAM_ACCESS_TOKEN_SECRET"),
         access_token_ttl_seconds=_env_int("IAM_ACCESS_TOKEN_TTL_SECONDS", 900),
         refresh_token_ttl_seconds=_env_int("IAM_REFRESH_TTL_SECONDS", 14 * 24 * 3600),
@@ -70,6 +70,19 @@ def get_settings() -> Settings:
         redis_key_prefix=(os.environ.get("IAM_REDIS_KEY_PREFIX") or "iam:"),
         grace_backend=grace_backend,
     )
+
+
+def _redis_url(grace_backend: str) -> str | None:
+    """redis 后端必须给出连接串；只有显式 memory 才允许为空。"""
+    value = (os.environ.get("IAM_REDIS_URL") or "").strip()
+    if not value:
+        if grace_backend == "redis":
+            raise SettingsError(
+                "missing required env: IAM_REDIS_URL (required by IAM_GRACE_BACKEND=redis;"
+                " set IAM_GRACE_BACKEND=memory only for single-instance use)"
+            )
+        return None
+    return value
 
 
 def reset_settings_cache() -> None:

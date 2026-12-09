@@ -182,3 +182,71 @@ def test_ac2_memory_backend_single_instance_returns_identical_tokens(
         monkeypatch.undo()
         reset_settings_cache()
         reset_grace_store()
+
+def test_grace_concurrent_only_before_successor_used(client, db):
+    """继任令牌尚未使用：窗口内重复提交返回同一组令牌，且库中 superseded_used_at 仍为空。"""
+    issued = login(client)
+    raw = issued.refresh_token
+    first = refresh(client, raw)
+    assert first.status_code == 200, first.text
+    successor = cookie_value(first)
+
+    duplicate = refresh(client, raw)
+    assert duplicate.status_code == 200, duplicate.text
+    assert duplicate.json()["access_token"] == first.json()["access_token"]
+    assert cookie_value(duplicate) == successor
+
+    db.expire_all()
+    old = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(raw))
+    )
+    assert old.used_at is not None
+    assert old.superseded_used_at is None, "继任令牌未使用，才允许并发宽限"
+
+
+def test_grace_after_successor_used_is_replay_401(client, db):
+    """继任令牌已被使用：即使距轮换不足 10 秒，旧令牌也必须 401 并吊销全家。"""
+    issued = login(client)
+    raw = issued.refresh_token
+    first = refresh(client, raw)
+    assert first.status_code == 200, first.text
+    successor = cookie_value(first)
+
+    used = refresh(client, successor)
+    assert used.status_code == 200, used.text
+
+    replay = refresh(client, raw)
+    assert replay.status_code == 401, replay.text
+    body = replay.json()
+    assert body["error"] == "refresh_reuse_detected"
+    assert body["family_revoked"] is True
+
+    db.expire_all()
+    old = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(raw))
+    )
+    assert old.superseded_used_at is not None
+    assert old.revoked_at is not None
+
+
+def test_grace_expired_is_replay_401(client, db, monkeypatch):
+    """宽限窗口过期（0.2s）后同一令牌再提交：401 + family 吊销，不返回缓存令牌。"""
+    monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "0.2")
+    reset_settings_cache()
+    try:
+        issued = login(client)
+        first = refresh(client, issued.refresh_token)
+        assert first.status_code == 200, first.text
+        rotated = cookie_value(first)
+
+        time.sleep(0.4)
+
+        replay = refresh(client, issued.refresh_token)
+        assert replay.status_code == 401, replay.text
+        body = replay.json()
+        assert body["error"] == "refresh_reuse_detected"
+        assert body["family_revoked"] is True
+        assert refresh(client, rotated).status_code == 401
+    finally:
+        monkeypatch.undo()
+        reset_settings_cache()

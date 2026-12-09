@@ -1,8 +1,8 @@
-"""一键自检：pytest → 离线自检 → 离线 AC2 → 端到端 demo，逐项打印状态。
+"""一键自检：pytest -> 离线自检 -> 离线 AC2 -> 端到端 demo -> 凭据自检，逐项打印状态。
 
 只用标准库；全部子进程都以仓库根目录为工作目录，不依赖外部数据库/Redis
 （测试与 demo 在缺环境变量时自动使用临时 SQLite + 进程内宽限后端）。
-任一步骤失败即以非 0 退出；全过末行固定为 SELFCHECK PASS 4/4。
+任一步骤失败即以非 0 退出；全过末行固定为 SELFCHECK PASS 5/5。
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ STEPS = [
     ("verify_offline", [PY, "scripts/verify_offline.py"], "RESULT: PASS"),
     ("ac2_offline", [PY, "scripts/ac2_offline.py"], "RESULT: PASS"),
     ("demo_flow", [PY, "scripts/demo_flow.py"], "DEMO OK"),
+    ("env_only_check", [PY, "scripts/env_only_check.py"], "RESULT: PASS"),
 ]
 
 
@@ -39,7 +40,7 @@ def main() -> int:
         if ok:
             passed += 1
         state = "PASS" if ok else "FAIL"
-        print(f"[{index}/4] {name:<14} {state}  exit={proc.returncode}  {tail[:100]}")
+        print(f"[{index}/{len(STEPS)}] {name:<14} {state}  exit={proc.returncode}  {tail[:100]}")
         if not ok:
             for line in lines[-12:]:
                 print("   | " + line)
