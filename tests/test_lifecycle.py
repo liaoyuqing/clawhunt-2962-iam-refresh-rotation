@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.models import AuthEvent, AuthSession, RefreshToken
 from app.token_logic import hash_token
-from tests.support import login, refresh
+from tests.support import cookie_value, login, refresh
 
 
 def _parse(value: str) -> datetime:
@@ -29,10 +29,13 @@ def test_sliding_expiry_extends_last_seen(client, db):
     rotated = refresh(client, issued.refresh_token)
     assert rotated.status_code == 200
     now = datetime.now(timezone.utc)
-    second_expiry = _parse(rotated.json()["refresh_expires_at"])
 
     db.rollback()
     db.expire_all()
+    new_row = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(cookie_value(rotated)))
+    )
+    second_expiry = new_row.expires_at
     session_row = db.get(AuthSession, issued.session_id)
     assert session_row.last_seen_at > before_seen, "成功刷新必须把 last_seen_at 推到当前时刻"
     assert session_row.expires_at == min(

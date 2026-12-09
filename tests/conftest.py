@@ -1,4 +1,4 @@
-"""测试夹具：有 IAM_TEST_DATABASE_URL 时用 PostgreSQL（独立 schema + Alembic 迁移）；
+﻿"""测试夹具：有 IAM_TEST_DATABASE_URL 时用 PostgreSQL（独立 schema + Alembic 迁移）；
 没有时自动降级到临时文件 SQLite（裸跑也能 EXIT 0），依赖 PG 特性的用例自动 skip。
 
 连接串只从环境变量读（IAM_TEST_DATABASE_URL / IAM_REDIS_URL），仓库里不写任何库地址或口令。
@@ -57,7 +57,7 @@ def pytest_configure(config):
     if LITE:
         print(
             "\n[conftest] IAM_TEST_DATABASE_URL is not set: falling back to a temporary SQLite "
-            "database; PostgreSQL-only tests are skipped (set it to run all 35).\n",
+            "database; PostgreSQL-only tests are skipped (set it to run all 37).\n",
             flush=True,
         )
 

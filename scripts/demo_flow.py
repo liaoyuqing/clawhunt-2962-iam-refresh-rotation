@@ -33,11 +33,11 @@ from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 
 from app.db import get_engine, get_sessionmaker  # noqa: E402
-from app.grace import get_grace_store  # noqa: E402
+from app.grace_store import get_grace_store  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import AuthEvent, AuthSession, RefreshToken  # noqa: E402
 from app.service import issue_session  # noqa: E402
-from app.token_logic import cookie_flags, hash_token, iso  # noqa: E402
+from app.token_logic import cookie_flags, hash_token  # noqa: E402
 
 
 print(f"grace backend: {get_grace_store().backend}")
@@ -56,6 +56,11 @@ def refresh_header(response) -> str:
     return [h for h in response.headers.get_list("set-cookie") if h.startswith("iam_refresh=")][0]
 
 
+def access_cookie(response) -> str:
+    header = [h for h in response.headers.get_list("set-cookie") if h.startswith("iam_access=")][0]
+    return header.split(";", 1)[0].split("=", 1)[1]
+
+
 def login(label: str):
     """登录工单的对接点：服务端调用 issue_session 建会话并下发刷新令牌。"""
     session = get_sessionmaker()()
@@ -71,9 +76,7 @@ def login(label: str):
         )
     finally:
         session.close()
-    body = dict(tokens.body())
-    body["refresh_expires_at"] = iso(tokens.refresh_expires_at)
-    return body, tokens.refresh_token
+    return str(tokens.session_id), tokens.refresh_token
 
 
 def prepare_schema() -> None:
@@ -92,10 +95,8 @@ def main() -> int:
     client = TestClient(app)
 
     print("== 1. 建立会话（服务端调用 issue_session，登录校验属于登录工单） ==")
-    body, rt0 = login("demo-laptop")
-    sid = body["session_id"]
-    print(f"   sid={sid}")
-    print(f"   access={mask(body['access_token'])}  refresh={mask(rt0)}")
+    sid, rt0 = login("demo-laptop")
+    print(f"   sid={sid}  refresh={mask(rt0)}")
     print("   refresh 是 256 位随机串（43 字符），不是 JWT")
 
     print("== 2. 首次刷新：旧令牌用掉、签发新一对 ==")
@@ -103,16 +104,23 @@ def main() -> int:
     assert first.status_code == 200, first.text
     rt1 = refresh_cookie(first)
     flags = cookie_flags(refresh_header(first))
-    print(f"   new access={mask(first.json()['access_token'])}  new refresh={mask(rt1)}")
+    at1 = access_cookie(first)
+    print(f"   new access={mask(at1)}  new refresh={mask(rt1)}")
+    print(f"   body={first.json()}  X-Access-Token-Expires-In={first.headers.get('X-Access-Token-Expires-In')}")
     print(f"   cookie: HttpOnly={flags['httponly']} Secure={flags['secure']} SameSite={flags['samesite']} Path={flags['path']}")
-    print(f"   sliding expires_at={first.json()['refresh_expires_at']}")
+    db = get_sessionmaker()()
+    try:
+        row = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == hash_token(rt1)))
+        print(f"   sliding expires_at={row.expires_at.isoformat()}")
+    finally:
+        db.close()
     checks.append(("cookie_flags", flags["httponly"] and flags["secure"] and flags["samesite"].lower() == "strict"))
     checks.append(("rotate_200", first.status_code == 200 and rt1 != rt0))
 
     print("== 3. 宽限窗口内重复提交同一条旧令牌：返回同一组新令牌 ==")
     dup = client.post("/api/iam/auth/refresh", cookies={"iam_refresh": rt0})
     dup_rt = refresh_cookie(dup)
-    same = dup.status_code == 200 and dup.json()["access_token"] == first.json()["access_token"] and dup_rt == rt1
+    same = dup.status_code == 200 and access_cookie(dup) == at1 and dup_rt == rt1
     print(f"   status={dup.status_code}  same_tokens={same}")
     assert same
     checks.append(("grace_same_tokens", same))
@@ -134,7 +142,7 @@ def main() -> int:
         thread.join(timeout=60)
     responses = list(results.values())
     statuses = sorted(r.status_code for r in responses)
-    access_set = {r.json()["access_token"] for r in responses}
+    access_set = {access_cookie(r) for r in responses}
     cookie_set = {refresh_cookie(r) for r in responses}
     concurrent_same = len(responses) == 2 and statuses == [200, 200] and len(access_set) == 1 and len(cookie_set) == 1
     print(f"   statuses={statuses}  identical_tokens={concurrent_same}")

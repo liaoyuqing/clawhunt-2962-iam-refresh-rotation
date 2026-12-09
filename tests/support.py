@@ -15,6 +15,7 @@ from app.service import issue_session
 from app.token_logic import iso
 
 COOKIE_NAME = "iam_refresh"
+ACCESS_COOKIE_NAME = "iam_access"
 
 
 @dataclass
@@ -27,17 +28,21 @@ class LoginResult:
     refresh_expires_at: str
 
 
-def set_cookie_header(response) -> str:
-    """取响应里 iam_refresh 那条 Set-Cookie（一个响应可能有别的 cookie）。"""
-    headers = [h for h in response.headers.get_list("set-cookie") if h.startswith(f"{COOKIE_NAME}=")]
-    assert headers, f"no {COOKIE_NAME} Set-Cookie in response: {response.headers.get_list('set-cookie')}"
+def set_cookie_header(response, name: str = COOKIE_NAME) -> str:
+    """取响应里指定 Cookie 的 Set-Cookie（一个响应可能有多条）。"""
+    headers = [h for h in response.headers.get_list("set-cookie") if h.startswith(f"{name}=")]
+    assert headers, f"no {name} Set-Cookie in response: {response.headers.get_list('set-cookie')}"
     return headers[0]
 
 
-def cookie_value(response) -> str:
+def cookie_value(response, name: str = COOKIE_NAME) -> str:
     """从 Set-Cookie 里取令牌值（不含属性）。"""
-    header = set_cookie_header(response)
+    header = set_cookie_header(response, name)
     return header.split(";", 1)[0].split("=", 1)[1]
+
+
+def access_cookie_value(response) -> str:
+    return cookie_value(response, ACCESS_COOKIE_NAME)
 
 
 def login(

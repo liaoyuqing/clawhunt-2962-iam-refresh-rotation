@@ -11,7 +11,7 @@ from app.config import reset_settings_cache
 from app.models import AuthSession, RefreshToken
 from app.service import _claim
 from app.token_logic import client_fingerprint, hash_token
-from tests.support import cookie_value, login, refresh
+from tests.support import ACCESS_COOKIE_NAME, cookie_value, login, refresh
 
 
 def test_grace_requires_same_client_fingerprint(client, db):
@@ -56,7 +56,7 @@ def test_grace_same_fingerprint_returns_same_tokens(client, db):
         headers=headers,
     )
     assert first.status_code == duplicate.status_code == 200, duplicate.text
-    assert duplicate.json()["access_token"] == first.json()["access_token"]
+    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
     assert cookie_value(duplicate) == cookie_value(first)
 
 

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from .grace import get_grace_store
+from .grace_store import get_grace_store
 from .routes import router
 
 

@@ -1,4 +1,4 @@
-# IAM 刷新令牌轮换、重放检测与会话表
+﻿# IAM 刷新令牌轮换、重放检测与会话表
 
 会员空间平台的身份底座：一次登录对应一条会话（`auth_sessions`），会话下挂一条刷新令牌家族（`refresh_tokens`）。
 刷新接口每次把刷新令牌换新（一次性使用）；旧令牌被重放时立刻吊销整个家族与会话，并记审计事件。
@@ -21,7 +21,7 @@ app/
   lite.py          SQLite 兜底建表（去掉 PG 专有 CHECK，供裸跑测试/演示）
   models.py        auth_sessions / refresh_tokens / auth_events 三张表
   token_logic.py   纯逻辑：令牌生成、SHA-256、来源指纹、宽限判定、滑动续期、CookieSpec（只用标准库，零 Web 框架）
-  grace.py         10 秒宽限缓存：Redis 实现 + 进程内实现（后端选择与启动自检）
+  grace_store.py   10 秒宽限缓存：Redis 实现 + 进程内实现（后端选择与启动自检）
   service.py       签发会话、条件更新抢占、轮换、重放吊销、事件落库
   routes.py        /api/iam/auth/* 路由
 alembic/versions/0001_auth_sessions_refresh_tokens.py   建表迁移（含索引与约束）
@@ -54,14 +54,14 @@ tests/                      pytest，按 AC 编号组织
   +--> auth_sessions 一行 (id = sid, created_at = T0)
   +--> refresh_tokens 一行 (token_hash = sha256(R0), family_id = F, parent_id = NULL)
   +--> Set-Cookie: iam_refresh=R0 (HttpOnly; Secure; SameSite=Strict; Path=/api/iam/auth)
-       body: { access_token(15min, 内存), session_id, refresh_expires_at = now+14d }
+       body: { ok: true }（不含任何令牌字段；access 15min 只走 Cookie）
 
 POST /api/iam/auth/refresh  (Cookie: iam_refresh=R0)
   |
   +-- R0.used_at IS NULL ----> UPDATE ... SET used_at=now, rotated_to=R1.id, rotated_at=now, claim_fp=:fp
   |                            WHERE id=R0.id AND used_at IS NULL  (RETURNING id 有行才算抢到)
   |                            +--> 新 R1 入库 (parent_id = R0.id, expires_at = min(now+14d, T0+30d))
-  |                            +--> 新 access_token / 新 Cookie R1
+  |                            +--> 新 access Cookie + 新 refresh Cookie R1（body 仍只有 ok/rotated）
   |                            +--> Redis 暂存这组结果 10 秒 (key = grace:<sha256(R0)>)
   |
   +-- R0.used_at 非空 ----> 三态判定：
@@ -90,8 +90,8 @@ T0 + 30 天 ----> 会话硬顶：任何刷新都 401 session_expired，并吊销
 | --- | --- | --- |
 | 没带 Cookie | 401 `refresh_token_missing` | 无 |
 | 认不出的令牌 | 401 `refresh_token_unknown` | `auth_events.refresh_unknown_token` |
-| 未用过、未过期 | 200 新 access + 新 refresh | 旧行 `used_at`/`rotated_to`/`rotated_at`/`claim_fp`、新行入库、`refresh_rotated`、宽限缓存 10 秒 |
-| 已用过；继任未用、≤10 秒、指纹相同；缓存命中 | 200 与第一次**完全相同**的令牌 | `refresh_grace_replay` |
+| 未用过、未过期 | 200 `{"ok":true,"rotated":true}`；新 access/refresh 只经 Set-Cookie | 旧行 `used_at`/`rotated_to`/`rotated_at`/`claim_fp`、新行入库、`refresh_rotated`、宽限缓存 10 秒 |
+| 已用过；继任未用、≤10 秒、指纹相同；缓存命中 | 200 与第一次**完全相同**的 Cookie；body 仍只有 ok/rotated | `refresh_grace_replay` |
 | 已用过；继任未用、≤10 秒、指纹相同；缓存未就绪 | 最多等 3 秒；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
 | 已用过；指纹与首次轮换不同 | 401 `refresh_reuse_detected` | 全家 + 会话吊销；`reason=grace_client_mismatch` |
 | 已用过；**继任已被使用** | 401 `refresh_reuse_detected`（`family_revoked: true`） | 全家 + 会话吊销、`refresh_reuse_detected` |
@@ -105,13 +105,15 @@ T0 + 30 天 ----> 会话硬顶：任何刷新都 401 session_expired，并吊销
 
 ```
 iam_refresh=<43 字符随机串>; Path=/api/iam/auth; Max-Age=1209600; HttpOnly; Secure; SameSite=Strict
+iam_access=<HS256 紧凑令牌>; Path=/api/iam; Max-Age=900; HttpOnly; Secure; SameSite=Strict
 ```
 
 - `HttpOnly`：脚本读不到，XSS 拿不走刷新令牌；
 - `Secure`：只在 HTTPS 传输（本地 http 调试时浏览器会拒收，这是预期行为）；
 - `SameSite=Strict`：跨站请求不携带，CSRF 面收敛到同站；
 - `Path=/api/iam/auth`：只有刷新/登出接口会带上它；
-- 访问令牌只放在响应 body 里，由前端存内存，不落 Cookie、不落 localStorage。
+- 访问令牌也只放在 `iam_access` Cookie 里（Path=/api/iam，15 分钟），响应 body 不返回任何令牌；前端不再需要把令牌写内存或 localStorage。
+- 刷新成功响应统一为 `{"ok": true, "rotated": true}`；需要剩余秒数时读 `X-Access-Token-Expires-In` 响应头。
 - Cookie 只是纯数据（`CookieSpec`，由 `app.token_logic` 产生），Header 由路由层 `Response.set_cookie` 写入；
   因此 `import app.token_logic` 不会把 FastAPI 拖进 `sys.modules`（有测试断言）。
 
@@ -186,9 +188,9 @@ python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 32 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 34 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 35 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 37 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK

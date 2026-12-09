@@ -67,7 +67,11 @@ def compile_snippet(source: str, name: str) -> str:
             compile("def _snippet():\n" + source, name, "exec")
             return "COMPILE_OK(wrapped)"
         except SyntaxError as second:
-            return f"COMPILE_FAIL {second.msg}"
+            try:
+                compile("class _Snippet:\n" + source, name, "exec")
+                return "COMPILE_OK(wrapped-class)"
+            except SyntaxError:
+                return f"COMPILE_FAIL {second.msg}"
 
 
 def main() -> int:

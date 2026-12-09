@@ -23,6 +23,8 @@ REFRESH_TOKEN_BYTES = 32
 REFRESH_TOKEN_LENGTH = 43  # base64url(32 bytes) 去掉填充后的长度
 COOKIE_NAME = "iam_refresh"
 COOKIE_PATH = "/api/iam/auth"
+ACCESS_COOKIE_NAME = "iam_access"
+ACCESS_COOKIE_PATH = "/api/iam"
 
 # 重放/轮换判定结果
 OUTCOME_ROTATE = "rotate"
@@ -238,6 +240,15 @@ def refresh_cookie_spec(value: str, max_age_seconds: int) -> CookieSpec:
 
 def clear_refresh_cookie_spec() -> CookieSpec:
     return refresh_cookie_spec("", 0)
+
+
+def access_cookie_spec(value: str, max_age_seconds: int) -> CookieSpec:
+    """访问令牌 Cookie：同样 HttpOnly/Secure/Strict，作用域覆盖 /api/iam 业务接口。"""
+    return CookieSpec(ACCESS_COOKIE_NAME, value, int(max_age_seconds), ACCESS_COOKIE_PATH)
+
+
+def clear_access_cookie_spec() -> CookieSpec:
+    return access_cookie_spec("", 0)
 
 
 def cookie_flags(set_cookie_header: str) -> dict:

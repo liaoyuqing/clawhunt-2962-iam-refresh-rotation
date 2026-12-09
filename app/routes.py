@@ -14,7 +14,13 @@ from .config import get_settings
 from .db import get_db
 from .models import RefreshToken
 from .service import revoke_session, rotate_refresh
-from .token_logic import clear_refresh_cookie_spec, hash_token, refresh_cookie_spec
+from .token_logic import (
+    access_cookie_spec,
+    clear_access_cookie_spec,
+    clear_refresh_cookie_spec,
+    hash_token,
+    refresh_cookie_spec,
+)
 
 router = APIRouter(prefix="/api/iam/auth", tags=["iam-auth"])
 
@@ -47,6 +53,25 @@ def _apply_cookie(response: Response, spec) -> None:
     )
 
 
+def _refresh_response(response: Response, result, settings) -> dict:
+    """Write both tokens only as cookies; the body never carries a token."""
+    response.status_code = result.status_code
+    response.headers.update(NO_STORE)
+    if result.access_token:
+        spec = access_cookie_spec(result.access_token, result.expires_in)
+        response.set_cookie(
+            key=spec.name, value=spec.value, max_age=spec.max_age, path=spec.path,
+            secure=spec.secure, httponly=spec.httponly, samesite=spec.samesite,
+        )
+        response.headers["X-Access-Token-Expires-In"] = str(result.expires_in)
+    if result.refresh_token:
+        spec = refresh_cookie_spec(result.refresh_token, settings.refresh_token_ttl_seconds)
+        response.set_cookie(
+            key=spec.name, value=spec.value, max_age=spec.max_age, path=spec.path,
+            secure=spec.secure, httponly=spec.httponly, samesite=spec.samesite,
+        )
+    return {"ok": True, "rotated": True} if result.status_code == 200 else result.body
+
 @router.post("/refresh")
 def refresh(
     request: Request,
@@ -67,14 +92,7 @@ def refresh(
     result = rotate_refresh(
         db, raw, ip=_client_ip(request), user_agent=request.headers.get("user-agent")
     )
-    response.status_code = result.status_code
-    response.headers.update(NO_STORE)
-    if result.refresh_token:
-        _apply_cookie(
-            response,
-            refresh_cookie_spec(result.refresh_token, settings.refresh_token_ttl_seconds),
-        )
-    return result.body
+    return _refresh_response(response, result, settings)
 
 
 @router.post("/logout")
@@ -97,6 +115,7 @@ def logout(
                 user_agent=request.headers.get("user-agent"),
             )
     _apply_cookie(response, clear_refresh_cookie_spec())
+    _apply_cookie(response, clear_access_cookie_spec())
     response.headers.update(NO_STORE)
     return {"revoked": revoked}
 

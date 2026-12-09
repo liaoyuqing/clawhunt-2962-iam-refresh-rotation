@@ -10,7 +10,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .config import get_settings
-from .grace import get_grace_store, grace_key, lock_key
+from .grace_store import get_grace_store, grace_key, lock_key
 from .models import AuthEvent, AuthSession, RefreshToken
 from .token_logic import (
     OUTCOME_EXPIRED,
@@ -55,13 +55,8 @@ class IssuedTokens:
     family_id: uuid.UUID
 
     def body(self) -> dict:
-        return {
-            "access_token": self.access_token,
-            "token_type": "Bearer",
-            "expires_in": self.expires_in,
-            "session_id": str(self.session_id),
-            "refresh_expires_at": iso(self.refresh_expires_at),
-        }
+        # 只用于测试夹具/内部调用；HTTP 响应不返回任何令牌字段。
+        return {"ok": True, "rotated": False}
 
 
 @dataclass
@@ -69,6 +64,8 @@ class RefreshResult:
     status_code: int
     body: dict
     refresh_token: str | None = None
+    access_token: str | None = None
+    expires_in: int = 0
     reuse_detected: bool = False
     grace_replay: bool = False
     events: list[str] = field(default_factory=list)
@@ -206,7 +203,7 @@ def _grace_response(
 
     这一步不能省——否则 family 被吊销后，10 秒内重放旧令牌仍能拿到缓存里的新令牌。
     """
-    session_id = cached.get("body", {}).get("session_id")
+    session_id = cached.get("session_id") or cached.get("body", {}).get("session_id")
     session_row = db.get(AuthSession, uuid.UUID(session_id)) if session_id else None
     if session_row is None or session_row.revoked_at is not None or session_row.deleted_at is not None:
         store.set(key, {}, ttl_seconds=1)
@@ -245,6 +242,8 @@ def _grace_response(
         status_code=200,
         body=cached["body"],
         refresh_token=cached["refresh_token"],
+        access_token=cached.get("access_token"),
+        expires_in=int(cached.get("expires_in", 0)),
         grace_replay=True,
         events=["refresh_grace_replay"],
     )
@@ -655,19 +654,14 @@ def rotate_refresh(
         db.commit()
 
         access, ttl = _access_token(session_row, now)
-        tokens = IssuedTokens(
-            access_token=access,
-            refresh_token=new_raw,
-            expires_in=ttl,
-            refresh_expires_at=new_expires_at,
-            session_id=session_row.id,
-            family_id=row.family_id,
-        )
-        body = tokens.body()
+        body = {"ok": True, "rotated": True}
         store.set(
             key,
             {
                 "body": body,
+                "session_id": str(session_row.id),
+                "access_token": access,
+                "expires_in": ttl,
                 "refresh_token": new_raw,
                 "refresh_expires_at": iso(new_expires_at),
                 "rotated_at": iso(now),
@@ -675,7 +669,8 @@ def rotate_refresh(
             ttl_seconds=settings.refresh_grace_seconds,
         )
         return RefreshResult(
-            status_code=200, body=body, refresh_token=new_raw, events=["refresh_rotated"]
+            status_code=200, body=body, refresh_token=new_raw,
+            access_token=access, expires_in=ttl, events=["refresh_rotated"],
         )
     finally:
         if lock:

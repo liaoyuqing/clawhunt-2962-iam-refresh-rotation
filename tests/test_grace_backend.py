@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import SettingsError, reset_settings_cache
-from app.grace import GraceBackendError, get_grace_store, reset_grace_store
+from app.grace_store import GraceBackendError, get_grace_store, reset_grace_store
 from app.main import app
 
 

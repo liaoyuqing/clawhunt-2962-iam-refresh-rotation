@@ -8,7 +8,7 @@ from sqlalchemy import select
 from app.config import reset_settings_cache
 from app.models import AuthEvent, AuthSession, RefreshToken
 from app.token_logic import hash_token
-from tests.support import cookie_value, login, refresh
+from tests.support import ACCESS_COOKIE_NAME, cookie_value, login, refresh
 
 
 def _family_rows(db, family_id):
@@ -86,7 +86,7 @@ def test_ac1_duplicate_within_grace_window_returns_same_tokens(client, db):
     first = refresh(client, issued.refresh_token)
     second = refresh(client, issued.refresh_token)
     assert first.status_code == second.status_code == 200
-    assert first.json()["access_token"] == second.json()["access_token"]
+    assert cookie_value(first, ACCESS_COOKIE_NAME) == cookie_value(second, ACCESS_COOKIE_NAME)
     assert cookie_value(first) == cookie_value(second)
 
     family_id = _family_of(db, issued.refresh_token)

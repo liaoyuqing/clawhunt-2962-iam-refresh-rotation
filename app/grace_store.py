@@ -28,11 +28,11 @@ class GraceBackendError(RuntimeError):
 
 
 def grace_key(prefix: str, token_hash: str) -> str:
-    return f"{prefix}refresh:grace:{token_hash}"
+    return f"{prefix}grace:{token_hash}"
 
 
 def lock_key(prefix: str, token_hash: str) -> str:
-    return f"{prefix}refresh:lock:{token_hash}"
+    return f"{prefix}lock:{token_hash}"
 
 
 class GraceStore(Protocol):
@@ -79,10 +79,10 @@ class RedisGraceStore:
         return value if isinstance(value, dict) else None
 
     def set(self, key: str, payload: dict, ttl_seconds: float) -> None:
-        self._client.set(
+        self._client.setex(
             key,
+            max(1, int(round(float(ttl_seconds)))),
             json.dumps(payload, ensure_ascii=False),
-            px=max(100, int(float(ttl_seconds) * 1000)),
         )
 
     def acquire_lock(self, key: str, ttl_ms: int) -> str | None:
