@@ -57,9 +57,14 @@ def token_entropy_bytes(token: str) -> int:
 
 
 def client_fingerprint(ip: str | None, user_agent: str | None) -> str:
-    """请求来源指纹：IP 参与哈希但不落库，UA 先哈希再拼接，最终只存 32 位十六进制。"""
+    """请求来源指纹：IP 与 UA 各自先做 SHA-256，再组合后二次哈希。
+
+    先对 IP 单独哈希，原文不落库、不可逆；两个字段都只取摘要前缀再拼接，
+    因此指纹不能反推 IP，也不能把某字段的明文与库内指纹直接关联。
+    """
+    ip_hash = hashlib.sha256((ip or "").encode("utf-8")).hexdigest()[:16]
     ua_hash = hashlib.sha256((user_agent or "").encode("utf-8")).hexdigest()[:16]
-    material = f"{ip or ''}|{ua_hash}"
+    material = f"{ip_hash}|{ua_hash}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 

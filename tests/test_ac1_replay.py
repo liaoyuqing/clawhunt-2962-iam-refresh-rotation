@@ -105,6 +105,28 @@ def test_ac1_duplicate_within_grace_window_returns_same_tokens(client, db):
     assert session_row.revoked_at is None
 
 
+def test_rotated_to_points_to_successor(client, db):
+    """轮换成功后旧行的 rotated_to 必须指向新行 id，宽限靠它定位继任。"""
+    issued = login(client)
+    first = refresh(client, issued.refresh_token)
+    assert first.status_code == 200, first.text
+    successor_raw = cookie_value(first)
+
+    db.rollback()
+    old = db.scalar(
+        select(RefreshToken).where(
+            RefreshToken.token_hash == hash_token(issued.refresh_token)
+        )
+    )
+    new = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(successor_raw))
+    )
+    assert old is not None and new is not None
+    assert old.used_at is not None and old.rotated_at is not None
+    assert old.rotated_to == new.id, "rotated_to 必须指向继任令牌"
+    assert new.parent_id == old.id
+
+
 def test_ac1_replay_after_successor_used_is_rejected_within_grace_window(client, db):
     """继任令牌一旦被使用，旧令牌的提交立刻算重放——哪怕仍在 10 秒宽限内。"""
     issued = login(client)

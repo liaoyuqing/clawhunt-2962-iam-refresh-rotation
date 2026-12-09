@@ -96,8 +96,8 @@ T0 + 30 天 ----> 会话硬顶：任何刷新都 401 session_expired，并吊销
 | 已用过；指纹与首次轮换不同 | 401 `refresh_reuse_detected` | 全家 + 会话吊销；`reason=grace_client_mismatch` |
 | 已用过；**继任已被使用** | 401 `refresh_reuse_detected`（`family_revoked: true`） | 全家 + 会话吊销、`refresh_reuse_detected` |
 | 已用过；超过 10 秒 | 401 `refresh_reuse_detected` | 同上 |
-| 令牌过期（14 天未续） | 401 `refresh_token_expired` | `refresh_token_expired` |
-| 会话空闲超 14 天 | 401 `refresh_token_expired` | 同上 |
+| 令牌过期（14 天未续） | 401 `session_expired` | 全家 + 会话吊销；`reason=refresh_expired` |
+| 会话空闲超 14 天 | 401 `session_expired` | 全家 + 会话吊销；`reason=session_idle_expired` |
 | 会话超过 30 天硬顶 | 401 `session_expired` | 会话吊销、`session_expired` |
 | 令牌/会话已被吊销 | 401 `refresh_token_revoked` / `session_revoked` | `refresh_on_revoked_token` |
 
@@ -186,9 +186,9 @@ python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 28 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 32 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 31 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 35 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK

@@ -302,17 +302,56 @@ def _reuse(
     )
 
 
+def _expire(
+    db: Session, *, row: RefreshToken, session_row: AuthSession | None,
+    digest: str, ip: str | None, user_agent: str | None, now: datetime,
+    reason: str,
+) -> RefreshResult:
+    """过期令牌走到终点：吊销整个 family 与会话，写事件，返回 401 session_expired。"""
+    db.execute(
+        update(RefreshToken)
+        .where(RefreshToken.family_id == row.family_id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now, updated_at=now)
+    )
+    if session_row is not None and session_row.revoked_at is None:
+        session_row.revoked_at = now
+        session_row.revoke_reason = "session_expired"
+        session_row.updated_at = now
+    _event(
+        db, org_id=row.org_id, user_id=session_row.user_id if session_row else None,
+        session_id=row.session_id, family_id=row.family_id,
+        event_type="refresh_token_expired",
+        detail={"token_ref": token_ref(digest), "reason": reason, "family_revoked": True},
+        ip=ip, user_agent=user_agent, now=now,
+    )
+    db.commit()
+    return RefreshResult(
+        status_code=401,
+        body={
+            "error": "session_expired",
+            "reason": reason,
+            "family_revoked": True,
+            "message": "refresh token expired; re-authentication required",
+        },
+        events=["refresh_token_expired"],
+    )
+
+
 def _claim(
     db: Session, row: RefreshToken, now: datetime, new_id: uuid.UUID, claim_fp: str
 ) -> bool:
-    """原子抢占轮换权：条件更新只有 used_at 仍为空的那一个请求能成功。
+    """原子抢占轮换权：同一语句同时要求 used_at 为空且未过期。
 
-    同一语句写入 used_at / rotated_to / rotated_at / claim_fp，RETURNING 有行即首次轮换；
-    无返回行说明令牌已被用过，交给三态判定区分「并发重复」与「重放」。
+    写入 used_at / rotated_to / rotated_at / claim_fp，RETURNING 有行即首次轮换；
+    无返回行可能是已被用过（三态判定），也可能是刚好过期（expires_at 条件不满足）。
     """
     claim = db.execute(
         update(RefreshToken)
-        .where(RefreshToken.id == row.id, RefreshToken.used_at.is_(None))
+        .where(
+            RefreshToken.id == row.id,
+            RefreshToken.used_at.is_(None),
+            RefreshToken.expires_at > now,
+        )
         .values(
             used_at=now, rotated_to=new_id, rotated_at=now,
             claim_fp=claim_fp, updated_at=now,
@@ -341,8 +380,14 @@ def _rotation_lost(
     """抢锁失败：仅当继任者也未使用且仍在窗口内，才复用赢家那组令牌。"""
     db.rollback()
     fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
+    if fresh is not None and fresh.claim_fp is None:
+        # 赢家可能刚执行完条件更新、尚未提交：先等它的宽限结果落缓存，再重读一次。
+        _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
+        fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
     fresh_session = db.get(AuthSession, fresh.session_id) if fresh else None
     source = fresh or row
+    # 输家可能等过赢家提交；用请求进入后最新的时刻算窗口，避免 now < rotated_at 造成负 delta。
+    now = max(now, utcnow())
     successor_used_at = _successor_used_at(db, source)
     same_client = bool(
         source.claim_fp and source.claim_fp == client_fingerprint(ip, user_agent)
@@ -540,23 +585,10 @@ def rotate_refresh(
         )
 
     if outcome == OUTCOME_EXPIRED:
-        _event(
-            db,
-            org_id=row.org_id,
-            user_id=session_row.user_id if session_row else None,
-            session_id=row.session_id,
-            family_id=row.family_id,
-            event_type="refresh_token_expired",
-            detail={"reason": "refresh_expired" if row.expires_at <= now else "session_idle_expired"},
-            ip=ip,
-            user_agent=user_agent,
-            now=now,
-        )
-        db.commit()
-        return RefreshResult(
-            status_code=401,
-            body={"error": "refresh_token_expired", "message": "refresh token or session expired"},
-            events=["refresh_token_expired"],
+        reason = "refresh_expired" if row.expires_at <= now else "session_idle_expired"
+        return _expire(
+            db, row=row, session_row=session_row, digest=digest,
+            ip=ip, user_agent=user_agent, now=now, reason=reason,
         )
 
     # outcome == OUTCOME_ROTATE：正常轮换（并发下由 Redis 锁 + 条件更新保证只轮换一次）

@@ -88,7 +88,8 @@ def test_lifecycle_expired_refresh_token_rejected(client, db):
 
     rejected = refresh(client, issued.refresh_token)
     assert rejected.status_code == 401
-    assert rejected.json()["error"] == "refresh_token_expired"
+    assert rejected.json()["error"] == "session_expired"
+    assert rejected.json()["family_revoked"] is True
 
 
 def test_lifecycle_unknown_and_missing_tokens_rejected(client):
