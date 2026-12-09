@@ -304,15 +304,16 @@ def _reuse(
 def _claim(db: Session, row: RefreshToken, now: datetime, new_id: uuid.UUID) -> bool:
     """原子抢占轮换权：条件更新只有 used_at 仍为空的那一个请求能成功。
 
-    rowcount=1 是首次轮换，同一语句写入 rotated_to / rotated_at；rowcount=0 说明
-    令牌已被用过，交给三态判定区分「并发重复」与「重放」。
+    同一语句写入 used_at / rotated_to / rotated_at，RETURNING 有行即首次轮换；
+    无返回行说明令牌已被用过，交给三态判定区分「并发重复」与「重放」。
     """
     claim = db.execute(
         update(RefreshToken)
         .where(RefreshToken.id == row.id, RefreshToken.used_at.is_(None))
         .values(used_at=now, rotated_to=new_id, rotated_at=now, updated_at=now)
+        .returning(RefreshToken.id)
     )
-    return claim.rowcount == 1
+    return claim.first() is not None
 
 
 def _successor_used_at(db: Session, row: RefreshToken) -> datetime | None:
