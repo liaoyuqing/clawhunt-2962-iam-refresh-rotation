@@ -58,7 +58,7 @@ tests/                      pytest，按 AC 编号组织
 POST /api/iam/auth/refresh  (Cookie: iam_refresh=R0)
   |
   +-- R0.used_at IS NULL ----> UPDATE ... SET used_at=now, rotated_to=R1.id, rotated_at=now
-  |                            WHERE id=R0.id AND used_at IS NULL  (rowcount=1 才算抢到)
+  |                            WHERE id=R0.id AND used_at IS NULL  (RETURNING id 有行才算抢到)
   |                            +--> 新 R1 入库 (parent_id = R0.id, expires_at = min(now+14d, T0+30d))
   |                            +--> 新 access_token / 新 Cookie R1
   |                            +--> Redis 暂存这组结果 10 秒 (key = grace:<sha256(R0)>)
@@ -117,7 +117,7 @@ iam_refresh=<43 字符随机串>; Path=/api/iam/auth; Max-Age=1209600; HttpOnly;
 同一枚刷新令牌的两个并发请求会同时看到 `used_at IS NULL`。保护分三层：
 
 1. **Redis 锁**（`SET NX PX 5000`）：降低无谓争抢；
-2. **DB 条件更新**（`UPDATE ... WHERE id=:id AND used_at IS NULL`）：跨进程的唯一裁判，`rowcount == 1` 的那一个才轮换，
+2. **DB 条件更新**（`UPDATE ... WHERE id=:id AND used_at IS NULL`）：跨进程的唯一裁判，`RETURNING id` 有返回行的那一个才轮换，
    同一语句写入 `used_at`、`rotated_to`、`rotated_at`；
 3. **10 秒结果缓存**：赢家把「新 access + 新 refresh」整组写进 Redis，输家在窗口内读到同一组值。
 
