@@ -2,11 +2,13 @@
 
 本服务不提供任何开发登录端点：登录校验属于登录工单，登录成功后由服务端调用
 `app.service.issue_session()` 建立会话；测试用同一函数直接建会话，不经过 HTTP 后门。
+刷新令牌只从 HttpOnly Cookie 读取；请求体里出现任何令牌字段一律 400。
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, Request, Response
-from pydantic import BaseModel
+import json
+
+from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -25,12 +27,9 @@ from .token_logic import (
 router = APIRouter(prefix="/api/iam/auth", tags=["iam-auth"])
 
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-
-
-class RefreshRequest(BaseModel):
-    """可选 body：没有 body 时从 Cookie 取刷新令牌（工作台 Web 端就是这么用的）。"""
-
-    refresh_token: str | None = None
+TOKEN_BODY_KEYS = frozenset(
+    {"refresh_token", "refreshtoken", "token", "access_token", "accesstoken"}
+)
 
 
 def _client_ip(request: Request) -> str | None:
@@ -38,6 +37,23 @@ def _client_ip(request: Request) -> str | None:
     if forwarded:
         return forwarded.split(",")[0].strip()[:64]
     return request.client.host[:64] if request.client else None
+
+
+def _token_field(value) -> str | None:
+    """递归找 JSON body 里的令牌字段名；找到即拒绝，绝不从 body 取令牌。"""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and key.lower() in TOKEN_BODY_KEYS:
+                return key
+            found = _token_field(item)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _token_field(item)
+            if found:
+                return found
+    return None
 
 
 def _apply_cookie(response: Response, spec) -> None:
@@ -72,18 +88,25 @@ def _refresh_response(response: Response, result, settings) -> dict:
         )
     return {"ok": True, "rotated": True} if result.status_code == 200 else result.body
 
+
 @router.post("/refresh")
-def refresh(
+async def refresh(
     request: Request,
     response: Response,
-    payload: RefreshRequest | None = Body(default=None),
     db: Session = Depends(get_db),
 ):
-    """校验刷新令牌 → 轮换（或宽限复用 / 重放吊销）；新刷新令牌只走 HttpOnly Cookie。"""
+    """只从 HttpOnly Cookie 取刷新令牌；body 出现令牌字段直接 400。"""
     settings = get_settings()
-    raw = (payload.refresh_token if payload else None) or request.cookies.get(
-        settings.cookie_name
-    )
+    try:
+        payload = json.loads(await request.body() or b"{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = {}
+    field = _token_field(payload)
+    if field:
+        response.status_code = 400
+        response.headers.update(NO_STORE)
+        return {"error": "TOKEN_IN_BODY_REJECTED", "message": f"token field {field} is not accepted"}
+    raw = request.cookies.get(settings.cookie_name)
     if not raw:
         response.status_code = 401
         response.headers.update(NO_STORE)

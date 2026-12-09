@@ -9,7 +9,7 @@ import pytest
 
 from sqlalchemy import func, select, text
 
-from app.models import RefreshToken
+from app.models import AuthSession, RefreshToken
 from app.token_logic import REFRESH_TOKEN_LENGTH, hash_token, token_entropy_bytes
 from tests.support import cookie_value, login, refresh
 
@@ -127,6 +127,14 @@ def test_ac3_full_schema_scan_after_replay_and_grace(client, db):
     for probe in (raw, successor, latest):
         hits = [blob for blob in blobs if probe in blob]
         assert not hits, f"令牌原文出现在库内文本列（前 6 位 {probe[:6]}…）"
+
+    # 会话行不存 IP 原文：登录夹具用的 198.51.100.10 在全 schema 里 0 命中
+    raw_ip = "198.51.100.10"
+    assert not [blob for blob in blobs if raw_ip in blob], "原始 IP 出现在库内文本列"
+    session_row = db.get(AuthSession, issued.session_id)
+    assert session_row.client_fp is not None
+    assert len(session_row.client_fp) == 32
+    assert not hasattr(session_row, "ip")
 
     details = db.execute(text("select detail from auth_events")).scalars().all()
     assert details

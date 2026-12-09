@@ -21,7 +21,7 @@ from enum import Enum
 
 REFRESH_TOKEN_BYTES = 32
 REFRESH_TOKEN_LENGTH = 43  # base64url(32 bytes) 去掉填充后的长度
-COOKIE_NAME = "iam_refresh"
+COOKIE_NAME = "rt"
 COOKIE_PATH = "/api/iam/auth"
 ACCESS_COOKIE_NAME = "iam_access"
 ACCESS_COOKIE_PATH = "/api/iam"

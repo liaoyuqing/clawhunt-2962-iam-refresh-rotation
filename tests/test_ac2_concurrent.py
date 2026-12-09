@@ -36,7 +36,7 @@ def test_ac2_two_concurrent_refresh_requests_get_identical_tokens(client, db):
             barrier.wait(timeout=15)  # 两个线程都就位后再同时发请求
             results[name] = thread_client.post(
                 "/api/iam/auth/refresh",
-                cookies={"iam_refresh": issued.refresh_token},
+                cookies={"rt": issued.refresh_token},
             )
 
     threads = [threading.Thread(target=worker, args=(f"t{i}",)) for i in range(2)]
@@ -70,15 +70,15 @@ def test_ac2_concurrent_double_submit_does_not_revoke_session(client, db):
     """并发宽限完成后，会话仍然可用（下一个正常刷新请求能成功）。"""
     issued = login(client)
     first = client.post(
-        "/api/iam/auth/refresh", cookies={"iam_refresh": issued.refresh_token}
+        "/api/iam/auth/refresh", cookies={"rt": issued.refresh_token}
     )
     second = client.post(
-        "/api/iam/auth/refresh", cookies={"iam_refresh": issued.refresh_token}
+        "/api/iam/auth/refresh", cookies={"rt": issued.refresh_token}
     )
     assert first.status_code == second.status_code == 200
     carried = cookie_value(first)
     third = client.post(
-        "/api/iam/auth/refresh", cookies={"iam_refresh": carried}
+        "/api/iam/auth/refresh", cookies={"rt": carried}
     )
     assert third.status_code == 200, third.text
 
@@ -106,7 +106,7 @@ def test_ac2_grace_covers_only_unfinished_rotations(client, db):
     assert replay.json()["error"] == "refresh_reuse_detected"
     assert replay.json()["family_revoked"] is True
     assert not [
-        h for h in replay.headers.get_list("set-cookie") if h.startswith("iam_refresh=")
+        h for h in replay.headers.get_list("set-cookie") if h.startswith("rt=")
     ], "重放响应不得再发新 Cookie"
 
     assert refresh(client, latest).status_code == 401
@@ -166,7 +166,7 @@ def test_ac2_memory_backend_single_instance_returns_identical_tokens(
                 results.append(
                     thread_client.post(
                         "/api/iam/auth/refresh",
-                        cookies={"iam_refresh": issued.refresh_token},
+                        cookies={"rt": issued.refresh_token},
                     )
                 )
 

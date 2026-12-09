@@ -58,7 +58,7 @@ class AuthSession(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     site_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     device_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    client_fp: Mapped[str | None] = mapped_column(String(32), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(400), nullable=True)
     amr: Mapped[list[str]] = mapped_column(
         JSON().with_variant(ARRAY(String(32)), "postgresql"),
@@ -157,8 +157,6 @@ class AuthEvent(Base):
         server_default=text("'{}'"),
         default=dict,
     )
-    ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    user_agent: Mapped[str | None] = mapped_column(String(400), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow
     )

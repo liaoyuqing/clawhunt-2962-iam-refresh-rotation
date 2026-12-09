@@ -47,7 +47,7 @@ class Settings:
     session_absolute_ttl_seconds: int = 30 * 24 * 3600
     refresh_grace_seconds: float = 10.0
     redis_key_prefix: str = "iam:"
-    cookie_name: str = "iam_refresh"
+    cookie_name: str = "rt"
     cookie_path: str = "/api/iam/auth"
     grace_backend: str = "redis"
 

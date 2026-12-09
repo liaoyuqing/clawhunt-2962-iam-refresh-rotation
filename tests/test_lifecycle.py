@@ -109,7 +109,7 @@ def test_lifecycle_unknown_and_missing_tokens_rejected(client):
 def test_lifecycle_logout_revokes_session_and_family(client, db):
     """登出后会话与整条 family 都失效，再用旧刷新令牌是 401。"""
     issued = login(client)
-    out = client.post("/api/iam/auth/logout", cookies={"iam_refresh": issued.refresh_token})
+    out = client.post("/api/iam/auth/logout", cookies={"rt": issued.refresh_token})
     assert out.status_code == 200 and out.json()["revoked"] is True
 
     db.rollback()

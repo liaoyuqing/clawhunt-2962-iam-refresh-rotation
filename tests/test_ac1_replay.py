@@ -168,3 +168,39 @@ def test_ac1_replay_after_successor_used_is_rejected_within_grace_window(client,
 
     sibling = refresh(client, latest)
     assert sibling.status_code == 401, sibling.text
+
+
+def test_replay_writes_reuse_detected_event(client, db, monkeypatch):
+    """重放 401 后 auth_events 恰有一行 refresh_reuse_detected，且 detail 不含原文。"""
+    monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "1")
+    reset_settings_cache()
+    try:
+        issued = login(client)
+        first = refresh(client, issued.refresh_token)
+        assert first.status_code == 200, first.text
+        time.sleep(1.3)
+
+        replay = refresh(client, issued.refresh_token)
+        assert replay.status_code == 401, replay.text
+        assert replay.json()["error"] == "refresh_reuse_detected"
+        assert replay.json()["family_revoked"] is True
+
+        db.rollback()
+        events = list(
+            db.scalars(
+                select(AuthEvent).where(
+                    AuthEvent.event_type == "refresh_reuse_detected",
+                    AuthEvent.session_id == issued.session_id,
+                )
+            )
+        )
+        assert len(events) == 1, [event.event_type for event in events]
+        event = events[0]
+        assert event.event_type == "refresh_reuse_detected"
+        assert event.detail["token_ref"].startswith("hash8:")
+        assert event.detail["family_id"] == str(_family_of(db, issued.refresh_token))
+        assert issued.refresh_token not in str(event.detail)
+        assert issued.refresh_token not in replay.text
+    finally:
+        monkeypatch.undo()
+        reset_settings_cache()

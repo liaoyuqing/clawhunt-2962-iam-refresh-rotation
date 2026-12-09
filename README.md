@@ -1,4 +1,4 @@
-﻿# IAM 刷新令牌轮换、重放检测与会话表
+# IAM 刷新令牌轮换、重放检测与会话表
 
 会员空间平台的身份底座：一次登录对应一条会话（`auth_sessions`），会话下挂一条刷新令牌家族（`refresh_tokens`）。
 刷新接口每次把刷新令牌换新（一次性使用）；旧令牌被重放时立刻吊销整个家族与会话，并记审计事件。
@@ -26,6 +26,7 @@ app/
   routes.py        /api/iam/auth/* 路由
 alembic/versions/0001_auth_sessions_refresh_tokens.py   建表迁移（含索引与约束）
 alembic/versions/0002_refresh_claim_fp.py               给 refresh_tokens 加 claim_fp（宽限绑定来源指纹）
+alembic/versions/0003_auth_events_and_client_fp.py      auth_events 建表 + auth_sessions.client_fp（不存 IP 原文）
 scripts/verify_offline.py   纯标准库离线自检（不连库，43 项）
 scripts/ac2_offline.py      纯标准库离线复现 AC2：8 线程同令牌并发只得到一组结果
 scripts/demo_flow.py        端到端演示（无环境变量时自动用临时 SQLite）
@@ -38,9 +39,9 @@ tests/                      pytest，按 AC 编号组织
 
 | 表 | 关键列 | 说明 |
 | --- | --- | --- |
-| `auth_sessions` | `id`(=sid)、`org_id`、`user_id`、`device_label`、`ip`、`user_agent`、`amr`、`created_at`、`last_seen_at`、`expires_at`、`revoked_at`、`revoke_reason` | 一条登录一条会话；`id` 即访问令牌里的 `sid` |
+| `auth_sessions` | `id`(=sid)、`org_id`、`user_id`、`device_label`、`client_fp`、`user_agent`、`amr`、`created_at`、`last_seen_at`、`expires_at`、`revoked_at`、`revoke_reason` | 一条登录一条会话；`id` 即访问令牌里的 `sid`；只存来源指纹，不存 IP 原文 |
 | `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`rotated_to`、`rotated_at`、`claim_fp`、`issued_at`、`expires_at`、`used_at`、`revoked_at` | 只存摘要；`parent_id`/`rotated_to` 串成家族链；`claim_fp` 是首次轮换请求指纹（不存 IP 原文）；「继任是否已用」运行期经 `rotated_to` 派生 |
-| `auth_events` | `event_type`、`session_id`、`family_id`、`detail`(JSONB)、`ip`、`user_agent`、`created_at` | 审计流水；`detail` 里只放 id、`token_ref`（`hash8:<摘要前 8 位>`）、`reason`、`client_ip`、`user_agent` |
+| `auth_events` | `event_type`、`session_id`、`family_id`、`detail`(JSONB)、`created_at` | 审计流水；`detail` 里只放 id、`token_ref`（`hash8:<摘要前 8 位>`）、`reason`，不落 IP/UA 原文 |
 
 三张表都带 `id`(UUID) / `org_id` / `created_at` / `updated_at` / `deleted_at`（`auth_events` 为事件表，按约定保留 `org_id`/`created_at`/`updated_at`）。
 `refresh_tokens.token_hash` 上有唯一索引与 `token_hash ~ '^[0-9a-f]{64}$'` 的 CHECK 约束：任何非 SHA-256 十六进制的值都写不进去。
@@ -53,10 +54,10 @@ tests/                      pytest，按 AC 编号组织
   |
   +--> auth_sessions 一行 (id = sid, created_at = T0)
   +--> refresh_tokens 一行 (token_hash = sha256(R0), family_id = F, parent_id = NULL)
-  +--> Set-Cookie: iam_refresh=R0 (HttpOnly; Secure; SameSite=Strict; Path=/api/iam/auth)
+  +--> Set-Cookie: rt=R0 (HttpOnly; Secure; SameSite=Strict; Path=/api/iam/auth)
        body: { ok: true }（不含任何令牌字段；access 15min 只走 Cookie）
 
-POST /api/iam/auth/refresh  (Cookie: iam_refresh=R0)
+POST /api/iam/auth/refresh  (Cookie: rt=R0)
   |
   +-- R0.used_at IS NULL ----> UPDATE ... SET used_at=now, rotated_to=R1.id, rotated_at=now, claim_fp=:fp
   |                            WHERE id=R0.id AND used_at IS NULL  (RETURNING id 有行才算抢到)
@@ -88,6 +89,7 @@ T0 + 30 天 ----> 会话硬顶：任何刷新都 401 session_expired，并吊销
 
 | 输入状态 | 响应 | 副作用 |
 | --- | --- | --- |
+| 请求体出现令牌字段 | 400 `TOKEN_IN_BODY_REJECTED` | 不读 body，不改库 |
 | 没带 Cookie | 401 `refresh_token_missing` | 无 |
 | 认不出的令牌 | 401 `refresh_token_unknown` | `auth_events.refresh_unknown_token` |
 | 未用过、未过期 | 200 `{"ok":true,"rotated":true}`；新 access/refresh 只经 Set-Cookie | 旧行 `used_at`/`rotated_to`/`rotated_at`/`claim_fp`、新行入库、`refresh_rotated`、宽限缓存 10 秒 |
@@ -104,7 +106,7 @@ T0 + 30 天 ----> 会话硬顶：任何刷新都 401 session_expired，并吊销
 ## Cookie 属性
 
 ```
-iam_refresh=<43 字符随机串>; Path=/api/iam/auth; Max-Age=1209600; HttpOnly; Secure; SameSite=Strict
+rt=<43 字符随机串>; Path=/api/iam/auth; Max-Age=1209600; HttpOnly; Secure; SameSite=Strict
 iam_access=<HS256 紧凑令牌>; Path=/api/iam; Max-Age=900; HttpOnly; Secure; SameSite=Strict
 ```
 
@@ -141,7 +143,7 @@ lifespan 阶段直接抛 `GraceBackendError`（错误信息点名 `redis` 与修
 ## 审计事件不落原文
 
 所有 `auth_events.detail` 只允许出现：`token_id` / `new_token_id` / `previous_token_id`、`token_ref`
-（`hash8:` + SHA-256 前 8 位）、`family_id`、`reason`、`client_ip`、`user_agent`。
+（`hash8:` + SHA-256 前 8 位）、`token_id`、`family_id`、`reason`。
 集中式 helper `token_ref()` 是唯一入口；401 响应体、异常消息、日志里都不含提交的令牌原文。
 测试会对整个 schema 的每一行做序列化扫描（PG 用 `to_jsonb`，SQLite 用 `sqlite_master` 遍历），
 在「并发宽限 + 重放」都发生之后再扫一遍，断言令牌原文 0 命中。
@@ -188,9 +190,9 @@ python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 34 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 36 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 37 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 39 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK

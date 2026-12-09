@@ -14,7 +14,7 @@ from app.db import get_sessionmaker
 from app.service import issue_session
 from app.token_logic import iso
 
-COOKIE_NAME = "iam_refresh"
+COOKIE_NAME = "rt"
 ACCESS_COOKIE_NAME = "iam_access"
 
 

@@ -154,7 +154,7 @@ def main() -> int:
     check("cookie SameSite is Strict", flags["samesite"].lower() == "strict")
     check("cookie Path is /api/iam/auth", flags["path"] == "/api/iam/auth")
     check("cookie Max-Age is 14 days", flags["max_age"] == str(14 * 24 * 3600))
-    insecure = cookie_flags("iam_refresh=v; Path=/")
+    insecure = cookie_flags("rt=v; Path=/")
     check("insecure cookie is detected as missing flags", not (insecure["httponly"] or insecure["secure"] or insecure["samesite"]))
 
     # 7) 审计引用只暴露摘要前 8 位；三态宽限判定（并发重复 vs 重放）

@@ -31,7 +31,7 @@ def test_ac4_set_cookie_has_httponly_secure_samesite_strict(client):
 
 def test_ac4_flags_check_detects_insecure_cookie():
     """反向对照：把同样的断言套在一条不安全的 Cookie 上必须报出缺项。"""
-    insecure = "iam_refresh=placeholder-value; Path=/; Max-Age=1209600"
+    insecure = "rt=placeholder-value; Path=/; Max-Age=1209600"
     flags = cookie_flags(insecure)
     assert flags["httponly"] is False
     assert flags["secure"] is False

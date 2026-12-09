@@ -19,14 +19,14 @@ def test_grace_requires_same_client_fingerprint(client, db):
     issued = login(client)
     first = client.post(
         "/api/iam/auth/refresh",
-        cookies={"iam_refresh": issued.refresh_token},
+        cookies={"rt": issued.refresh_token},
         headers={"user-agent": "pytest-client-A"},
     )
     assert first.status_code == 200, first.text
 
     replay = client.post(
         "/api/iam/auth/refresh",
-        cookies={"iam_refresh": issued.refresh_token},
+        cookies={"rt": issued.refresh_token},
         headers={"user-agent": "pytest-client-B"},
     )
     assert replay.status_code == 401, replay.text
@@ -47,12 +47,12 @@ def test_grace_same_fingerprint_returns_same_tokens(client, db):
     headers = {"user-agent": "pytest-client-A"}
     first = client.post(
         "/api/iam/auth/refresh",
-        cookies={"iam_refresh": issued.refresh_token},
+        cookies={"rt": issued.refresh_token},
         headers=headers,
     )
     duplicate = client.post(
         "/api/iam/auth/refresh",
-        cookies={"iam_refresh": issued.refresh_token},
+        cookies={"rt": issued.refresh_token},
         headers=headers,
     )
     assert first.status_code == duplicate.status_code == 200, duplicate.text
@@ -69,7 +69,7 @@ def test_grace_after_rotated_at_window_is_replay(client, db, monkeypatch):
         headers = {"user-agent": "pytest-client-A"}
         first = client.post(
             "/api/iam/auth/refresh",
-            cookies={"iam_refresh": issued.refresh_token},
+            cookies={"rt": issued.refresh_token},
             headers=headers,
         )
         assert first.status_code == 200, first.text
@@ -77,7 +77,7 @@ def test_grace_after_rotated_at_window_is_replay(client, db, monkeypatch):
         time.sleep(0.4)
         replay = client.post(
             "/api/iam/auth/refresh",
-            cookies={"iam_refresh": issued.refresh_token},
+            cookies={"rt": issued.refresh_token},
             headers=headers,
         )
         assert replay.status_code == 401, replay.text

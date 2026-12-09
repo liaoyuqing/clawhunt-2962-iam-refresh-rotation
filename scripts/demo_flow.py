@@ -48,12 +48,12 @@ def mask(token: str) -> str:
 
 
 def refresh_cookie(response) -> str:
-    header = [h for h in response.headers.get_list("set-cookie") if h.startswith("iam_refresh=")][0]
+    header = [h for h in response.headers.get_list("set-cookie") if h.startswith("rt=")][0]
     return header.split(";", 1)[0].split("=", 1)[1]
 
 
 def refresh_header(response) -> str:
-    return [h for h in response.headers.get_list("set-cookie") if h.startswith("iam_refresh=")][0]
+    return [h for h in response.headers.get_list("set-cookie") if h.startswith("rt=")][0]
 
 
 def access_cookie(response) -> str:
@@ -100,7 +100,7 @@ def main() -> int:
     print("   refresh 是 256 位随机串（43 字符），不是 JWT")
 
     print("== 2. 首次刷新：旧令牌用掉、签发新一对 ==")
-    first = client.post("/api/iam/auth/refresh", cookies={"iam_refresh": rt0})
+    first = client.post("/api/iam/auth/refresh", cookies={"rt": rt0})
     assert first.status_code == 200, first.text
     rt1 = refresh_cookie(first)
     flags = cookie_flags(refresh_header(first))
@@ -118,7 +118,7 @@ def main() -> int:
     checks.append(("rotate_200", first.status_code == 200 and rt1 != rt0))
 
     print("== 3. 宽限窗口内重复提交同一条旧令牌：返回同一组新令牌 ==")
-    dup = client.post("/api/iam/auth/refresh", cookies={"iam_refresh": rt0})
+    dup = client.post("/api/iam/auth/refresh", cookies={"rt": rt0})
     dup_rt = refresh_cookie(dup)
     same = dup.status_code == 200 and access_cookie(dup) == at1 and dup_rt == rt1
     print(f"   status={dup.status_code}  same_tokens={same}")
@@ -133,7 +133,7 @@ def main() -> int:
     def worker(name: str) -> None:
         with TestClient(app) as thread_client:
             barrier.wait(timeout=15)
-            results[name] = thread_client.post("/api/iam/auth/refresh", cookies={"iam_refresh": rt_a})
+            results[name] = thread_client.post("/api/iam/auth/refresh", cookies={"rt": rt_a})
 
     threads = [threading.Thread(target=worker, args=(f"t{i}",)) for i in range(2)]
     for thread in threads:
@@ -151,13 +151,13 @@ def main() -> int:
 
     print("== 4. 宽限窗口过去后重放同一条旧令牌：401 + 全家吊销 ==")
     time.sleep(1.3)
-    replay = client.post("/api/iam/auth/refresh", cookies={"iam_refresh": rt0})
+    replay = client.post("/api/iam/auth/refresh", cookies={"rt": rt0})
     print(f"   status={replay.status_code}  body={replay.json()}")
     assert replay.status_code == 401 and replay.json()["family_revoked"] is True
     checks.append(("replay_401_family_revoked", replay.status_code == 401 and replay.json()["family_revoked"] is True))
 
     print("== 5. 被吊销的同 family 令牌也不能再刷新 ==")
-    sibling = client.post("/api/iam/auth/refresh", cookies={"iam_refresh": rt1})
+    sibling = client.post("/api/iam/auth/refresh", cookies={"rt": rt1})
     print(f"   status={sibling.status_code}  error={sibling.json().get('error')}")
     assert sibling.status_code == 401
     checks.append(("sibling_401", sibling.status_code == 401))

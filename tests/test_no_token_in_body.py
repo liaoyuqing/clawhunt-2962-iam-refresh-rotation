@@ -40,3 +40,16 @@ def test_grace_body_also_has_no_token(client):
     assert cookie_value(duplicate) == cookie_value(first)
     assert access_cookie_value(duplicate) == access_cookie_value(first)
     assert issued.refresh_token not in duplicate.text
+
+def test_token_in_body_is_rejected(client):
+    """刷新令牌只能来自 HttpOnly Cookie；JSON body 里带令牌字段一律 400。"""
+    issued = login(client)
+    for field in ("refresh_token", "access_token", "token"):
+        response = client.post(
+            "/api/iam/auth/refresh",
+            json={field: issued.refresh_token},
+            cookies={"rt": issued.refresh_token},
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"] == "TOKEN_IN_BODY_REJECTED"
+        assert issued.refresh_token not in response.text

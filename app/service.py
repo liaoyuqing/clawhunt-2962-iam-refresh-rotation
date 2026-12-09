@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 from sqlalchemy.orm import Session
 
 from .config import get_settings
@@ -84,7 +84,7 @@ def _event(
     user_agent: str | None,
     now: datetime,
 ) -> None:
-    """写一条认证事件；detail 里只允许放 id 与摘要前缀，绝不放令牌原文。"""
+    """写一条认证事件；detail 只放 id 与摘要前缀，IP/UA 不落库。"""
     db.add(
         AuthEvent(
             org_id=org_id,
@@ -93,8 +93,6 @@ def _event(
             family_id=family_id,
             event_type=event_type,
             detail=detail,
-            ip=ip,
-            user_agent=(user_agent or None),
             created_at=now,
             updated_at=now,
         )
@@ -142,7 +140,7 @@ def issue_session(
         org_id=org_id,
         user_id=user_id,
         device_label=device_label,
-        ip=ip,
+        client_fp=client_fingerprint(ip, user_agent),
         user_agent=user_agent,
         amr=amr or [],
         created_at=now,
@@ -263,7 +261,7 @@ def _wait_for_grace(store, key: str, timeout_seconds: float) -> dict | None:
 def _reuse(
     db: Session, *, token_hash: str, org_id: uuid.UUID | None, session_id: uuid.UUID | None,
     family_id: uuid.UUID | None, user_id: uuid.UUID | None, ip: str | None,
-    user_agent: str | None, now: datetime, reason: str,
+    user_agent: str | None, now: datetime, reason: str, token_id: uuid.UUID | None = None,
 ) -> RefreshResult:
     """重放：吊销整个 family 与对应会话，写 auth_events，返回 401。"""
     if family_id is not None:
@@ -278,15 +276,19 @@ def _reuse(
             session_row.revoked_at = now
             session_row.revoke_reason = "refresh_reuse_detected"
             session_row.updated_at = now
-    _event(
-        db, org_id=org_id, user_id=user_id, session_id=session_id, family_id=family_id,
-        event_type="refresh_reuse_detected",
-        detail={
-            "token_ref": token_ref(token_hash),
-            "family_id": str(family_id) if family_id else None,
-            "reason": reason,
-        },
-        ip=ip, user_agent=user_agent, now=now,
+    db.execute(
+        insert(AuthEvent).values(
+            id=uuid.uuid4(), org_id=org_id, user_id=user_id,
+            session_id=session_id, family_id=family_id,
+            event_type="refresh_reuse_detected",
+            detail={
+                "token_ref": token_ref(token_hash),
+                "token_id": str(token_id) if token_id else None,
+                "family_id": str(family_id) if family_id else None,
+                "reason": reason,
+            },
+            created_at=now, updated_at=now,
+        )
     )
     db.commit()
     return RefreshResult(
@@ -419,7 +421,7 @@ def _rotation_lost(
         db, token_hash=digest, org_id=source.org_id, session_id=source.session_id,
         family_id=source.family_id,
         user_id=fresh_session.user_id if fresh_session else None,
-        ip=ip, user_agent=user_agent, now=now, reason=reason,
+        ip=ip, user_agent=user_agent, now=now, reason=reason, token_id=source.id,
     )
 
 
@@ -516,6 +518,7 @@ def rotate_refresh(
             user_agent=user_agent,
             now=now,
             reason="replay_without_grace_record",
+            token_id=row.id,
         )
 
     if outcome in (OUTCOME_REVOKED, OUTCOME_SESSION_REVOKED):
@@ -581,6 +584,7 @@ def rotate_refresh(
                 if successor_used_at is not None
                 else "replay_after_grace_window"
             ),
+            token_id=row.id,
         )
 
     if outcome == OUTCOME_EXPIRED:
