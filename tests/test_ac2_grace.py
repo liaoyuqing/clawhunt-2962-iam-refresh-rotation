@@ -56,6 +56,11 @@ def test_grace_same_fingerprint_returns_same_tokens(client, db):
     assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
     assert cookie_value(duplicate) == cookie_value(first)
 
+    db.rollback()
+    old = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == hash_token(issued.refresh_token)))
+    family = list(db.scalars(select(RefreshToken).where(RefreshToken.family_id == old.family_id)))
+    assert len(family) == 2, "宽限期内重复刷新只能新增一枚刷新令牌，不重复签发"
+
 
 def test_grace_window_uses_used_at_not_rotated_at(client, db):
     """窗口按 now-used_at 计算：即使 rotated_at 被写成很久以前，仍应命中宽限。"""
