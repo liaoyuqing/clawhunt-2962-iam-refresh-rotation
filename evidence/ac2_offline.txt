@@ -1,0 +1,3 @@
+﻿[PASS] session revoked: refresh_reuse_detected
+[PASS] token plaintext in auth_events: 0 (expected 0)
+RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401

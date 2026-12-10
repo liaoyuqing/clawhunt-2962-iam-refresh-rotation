@@ -1,4 +1,4 @@
-"""auth_sessions.ip：按题面保留会话 IP 列，但只存掩码网络前缀
+"""auth_sessions.ip：题面要求的会话 IP 列，存合法 IP 字面量（IPv4/IPv6 文本，45 字符够用）
 
 Revision ID: 0004_session_ip
 Revises: 0003_auth_events

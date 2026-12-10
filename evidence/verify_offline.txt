@@ -1,0 +1,10 @@
+﻿[PASS] 39. grace decision only applies to used tokens
+[PASS] 40. used token, successor unused, 3s ago -> concurrent
+[PASS] 41. used token, successor unused, exactly 10s -> concurrent
+[PASS] 42. used token, successor unused, 10.5s ago -> replay
+[PASS] 43. successor already used, 1s ago -> replay (grace does not apply)
+[PASS] 44. successor already used long ago -> replay
+[PASS] 45. successor used 0.1s ago inside window -> replay, not concurrent
+[PASS] 46. used_at in the future is never concurrent
+
+RESULT: PASS (46/46 checks)

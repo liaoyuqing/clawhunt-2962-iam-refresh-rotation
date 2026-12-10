@@ -1,0 +1,8 @@
+﻿[conftest] IAM_TEST_DATABASE_URL is not set: falling back to a temporary SQLite database; PostgreSQL-only tests are skipped (set it to run every case).
+
+......s...s...........s..............................                    [100%]
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_ac2_concurrent.py:19: requires PostgreSQL: cross-connection row locking
+SKIPPED [1] tests\test_ac2_concurrent.py:144: requires PostgreSQL: cross-connection row locking
+SKIPPED [1] tests\test_ac3_hash_only.py:17: requires PostgreSQL: the detail::text cast is PG-only syntax
+50 passed, 3 skipped in 6.63s

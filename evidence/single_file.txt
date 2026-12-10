@@ -1,0 +1,6 @@
+﻿AC1 replay-window 401 family_revoked=True session_revoked=True PASS
+AC1 sequential-replay 401 within_grace=True family_revoked=3 PASS
+AC2 same_tokens=True tokens_issued=1 body_access_only=True PASS
+AC3 hash_only raw_present=False sha256_match=True PASS
+AC4 cookie HttpOnly=True Secure=True SameSite=Strict Path=/api/iam/auth PASS
+RESULT: PASS ac=1,2,3,4
