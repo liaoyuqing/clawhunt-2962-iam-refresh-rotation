@@ -1,6 +1,6 @@
 # IAM 刷新令牌轮换、重放检测与会话表
 
-> 无依赖自包含复现入口：`python single_file/refresh_rotation.py`（纯标准库，末行 `RESULT: PASS ac=4`）。
+> 无依赖自包含复现入口：`python single_file/refresh_rotation.py`（纯标准库，AC1/AC3/AC4，末行 `RESULT: PASS ac=1,3,4`；AC2 并发宽限需 Redis，见 `scripts/ac2_offline.py`）。
 
 会员空间平台的身份底座：一次登录对应一条会话（`auth_sessions`），会话下挂一条刷新令牌家族（`refresh_tokens`）。
 刷新接口每次把刷新令牌换新（一次性使用）；旧令牌被重放时立刻吊销整个家族与会话，并记审计事件。
@@ -36,7 +36,7 @@ scripts/demo_flow.py        端到端演示（无环境变量时自动用临时 
 scripts/selfcheck.py            一键自检：pytest + 离线自检 + 离线 AC2 + demo + 环境自检
 scripts/check_body_snippets.py  校验交付正文代码块是否为仓库连续行原文
 tests/                      pytest，按 AC 编号组织
-single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/rotate/grace/replay 四段）
+single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/rotate/grace/replay 四段；AC1/AC3/AC4，AC2 并发见 ac2_offline.py）
 ```
 
 ## 数据模型
@@ -166,7 +166,7 @@ lifespan 阶段直接抛 `GraceBackendError`（错误信息点名 `redis` 与修
 git clone https://github.com/liaoyuqing/clawhunt-2962-iam-refresh-rotation
 cd clawhunt-2962-iam-refresh-rotation
 python single_file/refresh_rotation.py
-# RESULT: PASS ac=4（无依赖，先跑这一条）
+# RESULT: PASS ac=1,3,4（无依赖，先跑这一条；AC2 并发宽限见 scripts/ac2_offline.py）
 pip install -r requirements.txt
 python -m pytest -q
 # 判据是 EXIT 0 与 0 failed（条数随 commit 变化，本正文对应 commit 的实测见下）

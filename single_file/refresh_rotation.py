@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""自包含复现：mint -> rotate -> grace -> replay，仅标准库。末行 RESULT: PASS ac=4。"""
+"""自包含复现：mint -> rotate -> grace -> replay，仅标准库。覆盖 AC1/AC3/AC4；AC2 并发宽限需 Redis，见 scripts/ac2_offline.py。末行 RESULT: PASS ac=1,3,4。"""
 import hashlib, json, re, secrets, sqlite3, time, uuid
 from datetime import datetime, timedelta, timezone
 
@@ -149,7 +149,7 @@ def main():
     no_token = not any(t in body_text for t in first["cookies"].values())
     no_token = no_token and not re.search(r"[A-Za-z0-9_-]{43}", body_text)
     assert first["status"] == dup["status"] == 200 and same and no_token
-    print(f"AC2 grace same_tokens=True header_free=True body_has_token={not no_token} PASS")
+    print(f"grace-demo same_tokens=True header_free=True body_has_token={not no_token} PASS")
 
     dump = "\n".join(c2.iterdump())
     assert raw2 not in dump and hash_token(raw2) in dump
@@ -157,7 +157,7 @@ def main():
     header = cookie_header(first["cookies"]["refresh_token"])
     assert all(flag in header for flag in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/api/iam/auth"))
     print("AC4 cookie HttpOnly=True Secure=True SameSite=Strict Path=/api/iam/auth PASS")
-    print("RESULT: PASS ac=4")
+    print("RESULT: PASS ac=1,3,4")
     return 0
 
 
