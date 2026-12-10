@@ -15,6 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app import token_logic  # noqa: E402
+from app.service import rotated_expiry  # noqa: E402
 from app.token_logic import (  # noqa: E402
     OUTCOME_TOKEN_EXPIRED,
     OUTCOME_GRACE,
@@ -225,6 +226,32 @@ def main() -> int:
         grace_decision(used_at=now + timedelta(seconds=5),
                        successor_used_at=None, now=now, grace_seconds=10)
         is GraceDecision.REPLAY,
+    )
+
+    # 8) 轮换后的过期时间：14 天滑动与 30 天硬顶取早，且严格晚于被轮换的那一枚
+    tick = datetime(2026, 12, 10, 11, 39, 59, 365806, tzinfo=timezone.utc)
+    cap = absolute_session_expiry(tick, 30 * 24 * 3600)
+    check(
+        "same tick rotation moves expiry forward by 1s",
+        rotated_expiry(tick, tick + timedelta(days=14), cap, 14 * 24 * 3600)
+        == tick + timedelta(days=14, seconds=1),
+    )
+    check(
+        "no lift needed: expiry is exactly now + 14d",
+        rotated_expiry(tick, tick + timedelta(days=1), cap, 14 * 24 * 3600)
+        == tick + timedelta(days=14),
+    )
+    tight = tick + timedelta(seconds=2)
+    check(
+        "lift stops at the 30d session cap",
+        rotated_expiry(
+            tick, tick + timedelta(days=30), tight, 14 * 24 * 3600
+        ) == tight,
+    )
+    check(
+        "lift is at most one second",
+        rotated_expiry(tick, tick + timedelta(days=14), cap, 14 * 24 * 3600)
+        - (tick + timedelta(days=14)) <= timedelta(seconds=1),
     )
 
     failures = [name for name, ok in CHECKS if not ok]

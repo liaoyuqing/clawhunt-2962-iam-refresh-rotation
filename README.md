@@ -46,7 +46,7 @@ single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/r
 | 表 | 关键列 | 说明 |
 | --- | --- | --- |
 | `auth_sessions` | `id`(=sid)、`org_id`、`user_id`、`device_label`、`ip`、`user_agent`、`amr`、`created_at`、`last_seen_at`、`expires_at`(=created_at+30d)、`revoked_at`、`revoke_reason`；另有 `site_id`/`created_by`/`updated_at`/`deleted_at` | 一条登录一条会话；`id` 即访问令牌里的 `sid`；`ip`、`user_agent`、`device_label`、`amr` 按题面原样存，不做掩码或摘要；`expires_at` 登录时一次写定，刷新不延长 |
-| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`issued_at`、`expires_at`、`used_at`、`revoked_at`；另有 `org_id`/`rotated_at`/`created_at`/`updated_at` | 只存摘要；继任行用 `parent_id` 指向旧行；`expires_at` 每次轮换取 `min(now+14d, session.expires_at)`；「继任是否已用」运行期按 `parent_id` 派生 |
+| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`issued_at`、`expires_at`、`used_at`、`revoked_at`；另有 `org_id`/`rotated_at`/`created_at`/`updated_at` | 只存摘要；继任行用 `parent_id` 指向旧行；`expires_at` 每次轮换取 `min(max(now+14d, 上一枚+1s), session.expires_at)`（正常即 `now+14d`，只在同一刻度内连续轮换时抬 1 秒，硬顶余量不足 1 秒则停在硬顶）；「继任是否已用」运行期按 `parent_id` 派生 |
 | `auth_events` | `event_type`、`session_id`、`family_id`、`detail`(JSONB)、`created_at` | 审计流水；`detail` 里只放 id、`token_ref`（`hash8:<摘要前 8 位>`）、`reason`，不落令牌原文 |
 
 题面没有指纹列：早期版本为审计加过 `refresh_tokens.claim_fp` 与 `auth_sessions.client_fp`，
@@ -79,7 +79,11 @@ sequenceDiagram
 
 生命周期参数（都可环境变量覆盖）：访问令牌 15 分钟、刷新令牌 14 天滑动、会话绝对上限 30 天、并发宽限 10 秒。
 `auth_sessions.expires_at` 在登录时一次写定 = `created_at + 30d`，刷新只改 `last_seen_at`，不延长硬顶。
-每次成功轮换都令新刷新令牌 `expires_at = min(now + 14d, session.expires_at)`；刷新令牌自身过期
+每次成功轮换都令新刷新令牌 `expires_at = min(max(now + 14d, 上一枚 + 1s), session.expires_at)`。
+正常情况下它就是 `now + 14d`；只有在同一时钟刻度内连续轮换、`min(now + 14d, 硬顶)` 的结果不大于上一枚时，
+才抬到「上一枚 + 1 秒」——Windows 的时钟刻度是 15.625ms，登录与紧随其后的轮换常常落在同一刻度，
+不抬就会逐微秒原地不动。抬升最多 1 秒且绝不越过 30 天硬顶：硬顶余量不足 1 秒时停在硬顶，
+此时允许新令牌的 `expires_at` 不严格晚于上一枚（宁可边界保守，也不越过硬顶）。刷新令牌自身过期
 （14 天未续）返回 401 `TOKEN_EXPIRED` 并只吊销该令牌，会话到达 30 天硬顶返回 401 `SESSION_EXPIRED`。
 
 ## 刷新接口行为矩阵（三态）
@@ -135,16 +139,18 @@ python single_file/refresh_rotation.py
 # RESULT: PASS ac=1,2,3,4（无依赖，先跑这一条；AC2 由文件内的内存宽限存储复现）
 pip install -r requirements.txt
 python -m pytest -q
-# 裸跑：51 passed, 3 skipped（3 条 PG 专用），EXIT 0；接 PG+Redis 后 54 passed
+# 裸跑：54 passed, 3 skipped（3 条 PG 专用），EXIT 0；接 PG+Redis 后 57 passed
 python scripts/ac2_offline.py
 # RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
 python scripts/verify_offline.py
-# RESULT: PASS (46/46 checks)
+# RESULT: PASS (50/50 checks)
 python scripts/env_only_check.py
 # RESULT: PASS env_only=1 hardcoded=0
 python scripts/selfcheck.py
 # SELFCHECK PASS 5/5
 ```
+
+`evidence/` 里留着本次交付的原始输出，可直接翻：`stability.log`（连续 10 次全套 `EXIT=0`，末行 `RESULT: PASS stable=10/10`）、`pytest_sqlite.txt`、`single_file.txt`、`verify_offline.txt`、`ac2_offline.txt`。
 
 以上命令互不依赖外部数据库/Redis（测试与 demo 自动使用临时 SQLite 与进程内宽限后端；env_only_check 用空环境断言启动拒绝）。
 ## 运行方法
@@ -170,9 +176,9 @@ python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 51 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 54 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 54 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 57 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK

@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import insert, select, update
 from sqlalchemy.orm import Session
@@ -374,6 +374,27 @@ def _expire_session(
     )
 
 
+def rotated_expiry(
+    now: datetime,
+    previous_expires_at: datetime,
+    session_expires_at: datetime,
+    ttl_seconds: int,
+) -> datetime:
+    """轮换后新令牌的过期时间 = max(now + 14 天, 上一枚 + 1 秒) 再与 30 天硬顶取早。
+
+    正常情况下结果就是 now + 14 天；只有当 min(now + 14 天, 硬顶) 不大于上一枚的
+    expires_at 时，才把下限抬到「上一枚 + 1 秒」。触发场景是同一时钟刻度内的连续轮换：
+    Windows 上 datetime.now() 只有 15.625ms 的刻度，登录与紧随其后的轮换常落在同一刻度，
+    now + 14 天与上一枚逐微秒相等，只做 min() 的话继任令牌原地不动、链尾不比链头活得更久。
+
+    抬升最多 1 秒（硬顶余量不足 1 秒时更小），且绝不越过 30 天硬顶——min() 始终在最后。
+    硬顶余量不足 1 秒时停在硬顶，此时允许新令牌的 expires_at 不严格晚于上一枚：
+    宁可边界保守，也不越过硬顶。
+    """
+    slide = max(sliding_expiry(now, ttl_seconds), previous_expires_at + timedelta(seconds=1))
+    return min(slide, session_expires_at)
+
+
 def _claim(db: Session, row: RefreshToken, now: datetime) -> bool:
     """原子抢占轮换权：同一语句同时要求 used_at 为空且未过期。
 
@@ -624,9 +645,8 @@ def rotate_refresh(
                 body={"error": "session_revoked", "message": "session is no longer valid"},
             )
         new_raw = new_refresh_token()
-        new_expires_at = min(
-            sliding_expiry(now, settings.refresh_token_ttl_seconds),
-            session_row.expires_at,
+        new_expires_at = rotated_expiry(
+            now, row.expires_at, session_row.expires_at, settings.refresh_token_ttl_seconds
         )
         new_row = RefreshToken(
             id=new_id,
@@ -650,7 +670,11 @@ def rotate_refresh(
             session_id=row.session_id,
             family_id=row.family_id,
             event_type="refresh_rotated",
-            detail={"previous_token_id": str(row.id), "new_token_id": str(new_row.id)},
+            detail={
+                "previous_token_id": str(row.id),
+                "new_token_id": str(new_row.id),
+                "slide_stale": new_expires_at > sliding_expiry(now, settings.refresh_token_ttl_seconds),
+            },
             ip=ip,
             user_agent=user_agent,
             now=now,

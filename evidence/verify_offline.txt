@@ -44,5 +44,9 @@
 [PASS] 44. successor already used long ago -> replay
 [PASS] 45. successor used 0.1s ago inside window -> replay, not concurrent
 [PASS] 46. used_at in the future is never concurrent
+[PASS] 47. same tick rotation moves expiry forward by 1s
+[PASS] 48. no lift needed: expiry is exactly now + 14d
+[PASS] 49. lift stops at the 30d session cap
+[PASS] 50. lift is at most one second
 
-RESULT: PASS (46/46 checks)
+RESULT: PASS (50/50 checks)

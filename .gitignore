@@ -8,6 +8,7 @@ __pycache__/
 !.env.example
 *.log
 !evidence/*.txt
+!evidence/stability.log
 .coverage
 *.db
 *.db-wal

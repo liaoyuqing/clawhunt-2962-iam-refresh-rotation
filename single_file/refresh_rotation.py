@@ -98,6 +98,17 @@ def replay(conn, row, now, reason):
             "cookies": {}}
 
 
+def rotated_expiry(now, previous_expires_at, session_expires_at):
+    """14 天滑动与 30 天硬顶取早，再保证不早于「上一枚 + 1 秒」（同 app/service.py）。
+
+    正常情况下结果就是 now + 14 天；只有在同一时钟刻度内连续轮换、min() 结果不大于
+    上一枚时才抬 1 秒（粗时钟下轮换不原地不动）。抬升绝不越过 30 天硬顶：余量不足
+    1 秒就停在硬顶，此时允许不严格单调。
+    """
+    slide = max(now + RT_TTL, previous_expires_at + timedelta(seconds=1))
+    return min(slide, session_expires_at)
+
+
 def rotate(conn, grace, raw, ua, *, now=None, db_lock=None, claim_delay=0.0):
     """先判两类过期，再条件 UPDATE 抢占；已用过按宽限/重放分流。ua 不参与判定。
 
@@ -138,7 +149,7 @@ def rotate(conn, grace, raw, ua, *, now=None, db_lock=None, claim_delay=0.0):
                 " where id=? and used_at is null and expires_at>?",
                 (iso(now), iso(now), row["id"], iso(now))).rowcount
             if claimed == 1:
-                new_exp = min(now + RT_TTL, parse(ses["expires_at"]))
+                new_exp = rotated_expiry(now, parse(row["expires_at"]), parse(ses["expires_at"]))
                 conn.execute("insert into refresh_tokens(id, session_id, token_hash, family_id,"
                              " parent_id, issued_at, expires_at) values (?,?,?,?,?,?,?)",
                              (new_id, row["session_id"], hash_token(new_raw), row["family_id"],

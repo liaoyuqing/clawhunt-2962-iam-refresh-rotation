@@ -1,0 +1,11 @@
+RUN 1 EXIT=0 54 passed, 3 skipped
+RUN 2 EXIT=0 54 passed, 3 skipped
+RUN 3 EXIT=0 54 passed, 3 skipped
+RUN 4 EXIT=0 54 passed, 3 skipped
+RUN 5 EXIT=0 54 passed, 3 skipped
+RUN 6 EXIT=0 54 passed, 3 skipped
+RUN 7 EXIT=0 54 passed, 3 skipped
+RUN 8 EXIT=0 54 passed, 3 skipped
+RUN 9 EXIT=0 54 passed, 3 skipped
+RUN 10 EXIT=0 54 passed, 3 skipped
+RESULT: PASS stable=10/10
