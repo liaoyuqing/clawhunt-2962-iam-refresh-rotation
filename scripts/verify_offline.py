@@ -1,263 +1,272 @@
-"""离线自检：只用标准库，不连数据库/Redis，复算刷新令牌相关的纯逻辑。
+"""离线自检（纯标准库）：本文件不 import app/ 下任何模块，可单独复制出去运行。
 
-用法（仓库根目录）：python scripts/verify_offline.py
-逐项打印 PASS/FAIL，全过退出码 0；任何一项失败退出码 1。
+零第三方依赖、零网络、零数据库：只用 hashlib/hmac/base64/datetime/secrets/re/sys。
+按验收条件把刷新令牌轮换的纯逻辑重算一遍，跑 6 个场景，全过打印 RESULT: PASS cases=6。
+
+用法（仓库根目录或任意目录）：python verify_offline.py
+
+注意：这里是按题面写成的独立判定器（oracle），不读应用代码；
+真应用模块由仓库里的 pytest 与 scripts/verify_app_contract.py 覆盖。
 """
 from __future__ import annotations
 
+import base64
 import hashlib
-import pathlib
+import hmac
+import json
+import re
+import secrets
 import sys
-import time
 from datetime import datetime, timedelta, timezone
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from app import token_logic  # noqa: E402
-from app.service import rotated_expiry  # noqa: E402
-from app.token_logic import (  # noqa: E402
-    OUTCOME_TOKEN_EXPIRED,
-    OUTCOME_GRACE,
-    OUTCOME_IN_PROGRESS,
-    OUTCOME_REUSE,
-    OUTCOME_REVOKED,
-    OUTCOME_ROTATE,
-    OUTCOME_SESSION_EXPIRED,
-    OUTCOME_SESSION_REVOKED,
-    OUTCOME_UNKNOWN,
-    REFRESH_TOKEN_LENGTH,
-    GraceDecision,
-    RefreshState,
-    absolute_session_expiry,
-    capped_expiry,
-    clear_refresh_cookie_spec,
-    cookie_flags,
-    decide_refresh,
-    grace_decision,
-    hash_token,
-    new_refresh_token,
-    refresh_cookie_spec,
-    sign_access_token,
-    token_entropy_bytes,
-    token_ref,
-    verify_access_token,
-)
-
-CHECKS: list[tuple[str, bool]] = []
+TOKEN_BYTES = 32
+TOKEN_LENGTH = 43
+GRACE_SECONDS = 10.0
 
 
-def _raised_by(fn):
-    """执行 fn，返回它抛出的异常（没有抛出则返回 None）。"""
+def mint_refresh_token() -> str:
+    """256 位随机、URL 安全、43 字符、不是 JWT。"""
+    return base64.urlsafe_b64encode(secrets.token_bytes(TOKEN_BYTES)).rstrip(b"=").decode("ascii")
+
+
+def hash_token(raw: str) -> str:
+    """库里只存 SHA-256 十六进制摘要。"""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def token_ref(digest: str) -> str:
+    """审计事件只写摘要前 8 位。"""
+    return "hash8:" + digest[:8]
+
+
+def grace_decision(used_at, successor_used_at, now, grace_seconds):
+    """四输入三态：①继任已用→REPLAY ②窗口内→CONCURRENT ③超窗/未来→REPLAY。"""
+    if successor_used_at is not None:
+        return "REPLAY"
+    if used_at is None:
+        raise ValueError("grace_decision needs used_at")
+    delta = (now - used_at).total_seconds()
+    if 0 <= delta <= grace_seconds:
+        return "CONCURRENT"
+    return "REPLAY"
+
+
+def decide_refresh(state: dict) -> str:
+    """9 种状态组合的固定优先级，与生产实现同序。"""
+    if not state.get("found"):
+        return "UNKNOWN"
+    if state.get("revoked"):
+        return "REVOKED"
+    if state.get("session_revoked"):
+        return "SESSION_REVOKED"
+    if state.get("expired"):
+        return "TOKEN_EXPIRED"
+    if state.get("session_expired"):
+        return "SESSION_EXPIRED"
+    if state.get("session_absolute_expired"):
+        return "SESSION_EXPIRED"
+    if state.get("used"):
+        if state.get("grace_record"):
+            return "GRACE"
+        if state.get("grace_window_open"):
+            return "IN_PROGRESS"
+        return "REUSE"
+    return "ROTATE"
+
+
+def sliding_expiry(now, ttl_seconds: int):
+    return now + timedelta(seconds=ttl_seconds)
+
+
+def absolute_session_expiry(created_at, absolute_seconds: int):
+    return created_at + timedelta(seconds=absolute_seconds)
+
+
+def capped_expiry(now, ttl_seconds: int, session_created_at, absolute_seconds: int):
+    return min(sliding_expiry(now, ttl_seconds), absolute_session_expiry(session_created_at, absolute_seconds))
+
+
+def rotated_expiry(now, previous_expires_at, session_expires_at, ttl_seconds: int):
+    """同一刻度下也严格晚于上一枚：仅在相等/回退时抬 1 秒，且不越 30 天硬顶。"""
+    slide = max(sliding_expiry(now, ttl_seconds), previous_expires_at + timedelta(seconds=1))
+    return min(slide, session_expires_at)
+
+
+def b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def sign_access_token(claims: dict, secret: str) -> str:
+    header = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    body = b64url(json.dumps(claims, separators=(",", ":")).encode())
+    signing_input = f"{header}.{body}".encode("ascii")
+    signature = hmac.new(secret.encode(), signing_input, hashlib.sha256).digest()
+    return f"{header}.{body}.{b64url(signature)}"
+
+
+def verify_access_token(token: str, secret: str, now: int) -> dict | None:
     try:
-        fn()
-    except Exception as exc:  # noqa: BLE001 - 这里就是要观察任意异常类型
-        return exc
-    return None
+        header, body, signature = token.split(".")
+    except ValueError:
+        return None
+    signing_input = f"{header}.{body}".encode("ascii")
+    expected = hmac.new(secret.encode(), signing_input, hashlib.sha256).digest()
+    try:
+        given = base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4))
+    except Exception:
+        return None
+    if not hmac.compare_digest(expected, given):
+        return None
+    claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    if int(claims.get("exp", 0)) <= now:
+        return None
+    return claims
 
 
-def check(name: str, ok: bool) -> None:
-    CHECKS.append((name, bool(ok)))
+COOKIE_PATH = "/api/iam/auth"
+
+
+def cookie_header(value: str, max_age: int) -> str:
+    return (
+        f"rt={value}; Path={COOKIE_PATH}; Max-Age={max_age}; "
+        "HttpOnly; Secure; SameSite=Strict"
+    )
+
+
+def cookie_flags(header: str) -> dict:
+    """从 Set-Cookie 文本解析四个验收属性（不依赖任何框架的 Cookie 解析器）。"""
+    parts = [p.strip() for p in header.split(";")]
+    flags = {"httponly": False, "secure": False, "samesite": "", "path": "", "max_age": ""}
+    for part in parts[1:]:
+        name, _, value = part.partition("=")
+        key = name.strip().lower()
+        if key == "httponly":
+            flags["httponly"] = True
+        elif key == "secure":
+            flags["secure"] = True
+        elif key == "samesite":
+            flags["samesite"] = value.strip()
+        elif key == "path":
+            flags["path"] = value.strip()
+        elif key == "max-age":
+            flags["max_age"] = value.strip()
+    return flags
+
+
+CASES: list[tuple[str, list[tuple[str, bool]]]] = []
+
+
+def case(name: str, checks: list[tuple[str, bool]]) -> None:
+    CASES.append((name, checks))
 
 
 def main() -> int:
-    # 0) 纯标准库：核心逻辑导入后不得把 Web 框架拖进来（CookieSpec 只是数据）
-    check("token logic imports no fastapi", "fastapi" not in sys.modules)
-
-    # 1) 刷新令牌：256 位随机、43 字符、不是 JWT、互不相同
-    token = new_refresh_token()
-    check("refresh token length is 43 chars", len(token) == REFRESH_TOKEN_LENGTH)
-    check("refresh token entropy is 32 bytes (256 bit)", token_entropy_bytes(token) == 32)
-    check("refresh token is not a JWT (no dots)", token.count(".") == 0)
-    samples = {new_refresh_token() for _ in range(2000)}
-    check("2000 draws are all distinct", len(samples) == 2000)
-
-    # 2) 摘要：SHA-256 十六进制，且能对上已知向量
-    check("hash matches known sha256 vector", hash_token("abc") == hashlib.sha256(b"abc").hexdigest())
-    check("hash length is 64 hex chars", len(hash_token(token)) == 64 and all(c in "0123456789abcdef" for c in hash_token(token)))
-    check("hash is deterministic", hash_token(token) == hash_token(token))
-    check("different tokens hash differently", hash_token(token) != hash_token(new_refresh_token()))
-
-    # 2b) 访问令牌只保存在前端内存：纯逻辑层没有 access cookie 的构造器
-    check("no access cookie spec in token logic", not hasattr(token_logic, "access_cookie_spec"))
-    check(
-        "refresh cookie is the only token cookie",
-        refresh_cookie_spec("v", 60).name == "rt"
-        and refresh_cookie_spec("v", 60).path == "/api/iam/auth",
+    token = mint_refresh_token()
+    digest = hash_token(token)
+    case(
+        "case 1 refresh token: 43 chars, 256 bit, plain SHA-256, hash8 audit ref",
+        [
+            ("length is 43", len(token) == TOKEN_LENGTH),
+            ("256 bit of entropy", len(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))) == TOKEN_BYTES),
+            ("not a JWT (no dots)", "." not in token),
+            ("2000 draws are distinct", len({mint_refresh_token() for _ in range(2000)}) == 2000),
+            ("sha256 known vector", hash_token("abc") == hashlib.sha256(b"abc").hexdigest()),
+            ("digest is 64 hex chars", len(digest) == 64 and re.fullmatch(r"[0-9a-f]{64}", digest) is not None),
+            ("audit ref is hash8 prefix", token_ref(digest) == "hash8:" + digest[:8]),
+            ("audit ref never carries the digest", digest not in token_ref(digest)),
+        ],
     )
 
-    # 3) 重放判定表（9 种状态各一条）
-    check("unknown token -> unknown", decide_refresh(RefreshState(found=False)) == OUTCOME_UNKNOWN)
-    check(
-        "revoked token -> revoked",
-        decide_refresh(RefreshState(found=True, revoked=True, used=True, grace_window_open=True))
-        == OUTCOME_REVOKED,
-    )
-    check(
-        "used token inside grace with cached result -> grace replay",
-        decide_refresh(RefreshState(found=True, used=True, grace_record=True, grace_window_open=True))
-        == OUTCOME_GRACE,
-    )
-    check(
-        "used token inside grace without cached result -> in progress",
-        decide_refresh(RefreshState(found=True, used=True, grace_window_open=True))
-        == OUTCOME_IN_PROGRESS,
-    )
-    check(
-        "used token after grace window -> reuse",
-        decide_refresh(RefreshState(found=True, used=True, grace_window_open=False))
-        == OUTCOME_REUSE,
-    )
-    check(
-        "fresh token -> rotate",
-        decide_refresh(RefreshState(found=True)) == OUTCOME_ROTATE,
-    )
-    check(
-        "expired token -> TOKEN_EXPIRED",
-        decide_refresh(RefreshState(found=True, expired=True)) == OUTCOME_TOKEN_EXPIRED,
-    )
-    check(
-        "session revoked beats fresh token",
-        decide_refresh(RefreshState(found=True, session_revoked=True)) == OUTCOME_SESSION_REVOKED,
-    )
-    check(
-        "session absolute 30d cap -> session expired",
-        decide_refresh(RefreshState(found=True, session_absolute_expired=True)) == OUTCOME_SESSION_EXPIRED,
+    base = {"found": True}
+    case(
+        "case 2 refresh state machine: 9 combinations, fixed priority",
+        [
+            ("unknown token -> UNKNOWN", decide_refresh({"found": False}) == "UNKNOWN"),
+            ("revoked -> REVOKED", decide_refresh({**base, "revoked": True, "used": True}) == "REVOKED"),
+            ("cached result inside window -> GRACE", decide_refresh({**base, "used": True, "grace_record": True, "grace_window_open": True}) == "GRACE"),
+            ("used, window open, no result -> IN_PROGRESS", decide_refresh({**base, "used": True, "grace_window_open": True}) == "IN_PROGRESS"),
+            ("used, window closed -> REUSE", decide_refresh({**base, "used": True}) == "REUSE"),
+            ("fresh token -> ROTATE", decide_refresh(dict(base)) == "ROTATE"),
+            ("expired token -> TOKEN_EXPIRED", decide_refresh({**base, "expired": True}) == "TOKEN_EXPIRED"),
+            ("session revoked beats fresh", decide_refresh({**base, "session_revoked": True}) == "SESSION_REVOKED"),
+            ("30d absolute cap -> SESSION_EXPIRED", decide_refresh({**base, "session_absolute_expired": True}) == "SESSION_EXPIRED"),
+        ],
     )
 
-    # 4) 14 天滑动续期与 30 天硬顶
-    now = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
-    created = now - timedelta(days=20)
-    young_session = now - timedelta(days=5)
-    sliding = capped_expiry(now, 14 * 24 * 3600, young_session, 30 * 24 * 3600)
-    check("sliding expiry is 14 days when cap is far", sliding == now + timedelta(days=14))
-    late = now + timedelta(days=9)
-    capped = capped_expiry(late, 14 * 24 * 3600, created, 30 * 24 * 3600)
-    check("expiry is capped at session created_at + 30 days", capped == created + timedelta(days=30))
-    check("absolute session expiry is created_at + 30 days", absolute_session_expiry(created, 30 * 24 * 3600) == created + timedelta(days=30))
+    now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    def gd(seconds, successor=None, used=None):
+        return grace_decision(used if used is not None else now - timedelta(seconds=seconds), successor, now, GRACE_SECONDS)
+    raised = False
+    try:
+        grace_decision(None, None, now, GRACE_SECONDS)
+    except ValueError:
+        raised = True
+    case(
+        "case 3 concurrency grace vs replay: successor used always wins",
+        [
+            ("used 3s ago, successor unused -> CONCURRENT", gd(3) == "CONCURRENT"),
+            ("exactly 10s -> CONCURRENT", gd(10) == "CONCURRENT"),
+            ("10.5s -> REPLAY", gd(10.5) == "REPLAY"),
+            ("successor used 0.1s ago inside window -> REPLAY", gd(0.2, successor=now - timedelta(seconds=0.1)) == "REPLAY"),
+            ("successor used long ago -> REPLAY", gd(2 * 86400, successor=now - timedelta(days=2)) == "REPLAY"),
+            ("used_at in the future -> REPLAY", gd(0, successor=None, used=now + timedelta(seconds=5)) == "REPLAY"),
+            ("used_at is required", raised),
+        ],
+    )
 
-    # 5) 访问令牌 HS256 签名 / 校验 / 篡改 / 过期
+    tick = datetime(2026, 12, 10, 11, 39, 59, 365806, tzinfo=timezone.utc)
+    cap = absolute_session_expiry(tick, 30 * 86400)
+    tight = tick + timedelta(seconds=2)
+    case(
+        "case 4 sliding 14 days, 30 day cap, strictly increasing inside one clock tick",
+        [
+            ("14 days when the cap is far", capped_expiry(now, 14 * 86400, now - timedelta(days=5), 30 * 86400) == now + timedelta(days=14)),
+            ("capped at created_at + 30 days", capped_expiry(now + timedelta(days=9), 14 * 86400, now - timedelta(days=20), 30 * 86400) == now + timedelta(days=10)),
+            ("absolute expiry is created_at + 30 days", absolute_session_expiry(now, 30 * 86400) == now + timedelta(days=30)),
+            ("same tick rotation moves forward 1s", rotated_expiry(tick, tick + timedelta(days=14), cap, 14 * 86400) == tick + timedelta(days=14, seconds=1)),
+            ("no lift when already newer", rotated_expiry(tick, tick + timedelta(days=1), cap, 14 * 86400) == tick + timedelta(days=14)),
+            ("lift stops at the 30d cap", rotated_expiry(tick, tick + timedelta(days=30), tight, 14 * 86400) == tight),
+            ("lift is at most one second", rotated_expiry(tick, tick + timedelta(days=14), cap, 14 * 86400) - (tick + timedelta(days=14)) <= timedelta(seconds=1)),
+        ],
+    )
+
     secret = "offline-check-secret-not-a-credential"
     claims = {"sub": "u-1", "sid": "s-1", "typ": "access", "iat": 1, "exp": 2}
     signed = sign_access_token(claims, secret)
-    check("access token has 3 segments", len(signed.split(".")) == 3)
-    check("valid token verifies", verify_access_token(signed, secret, now=1) is not None)
-    check("tampered token is rejected", verify_access_token(signed + "x", secret, now=1) is None)
-    check("wrong secret is rejected", verify_access_token(signed, "other", now=1) is None)
-    check("expired token is rejected", verify_access_token(signed, secret, now=3) is None)
+    case(
+        "case 5 access token: HS256 sign/verify, tamper and expiry rejected",
+        [
+            ("3 segments", len(signed.split(".")) == 3),
+            ("valid token verifies", verify_access_token(signed, secret, now=1) is not None),
+            ("tampered token is rejected", verify_access_token(signed + "x", secret, now=1) is None),
+            ("wrong secret is rejected", verify_access_token(signed, "other", now=1) is None),
+            ("expired token is rejected", verify_access_token(signed, secret, now=3) is None),
+        ],
+    )
 
-    # 6) Cookie 属性与反向对照（CookieSpec 是纯数据，header 由脚本按规范拼出）
-    spec = refresh_cookie_spec("token-value", 14 * 24 * 3600)
-    check(
-        "cookie spec carries HttpOnly+Secure+Strict+Path",
-        spec.httponly and spec.secure and spec.samesite.lower() == "strict"
-        and spec.path == "/api/iam/auth",
-    )
-    check("cleared cookie spec has max_age 0", clear_refresh_cookie_spec().max_age == 0)
-    header = (
-        f"{spec.name}={spec.value}; Path={spec.path}; Max-Age={spec.max_age}; "
-        f"HttpOnly; Secure; SameSite={spec.samesite}"
-    )
+    header = cookie_header("v", 14 * 86400)
     flags = cookie_flags(header)
-    check("cookie has HttpOnly", flags["httponly"] is True)
-    check("cookie has Secure", flags["secure"] is True)
-    check("cookie SameSite is Strict", flags["samesite"].lower() == "strict")
-    check("cookie Path is /api/iam/auth", flags["path"] == "/api/iam/auth")
-    check("cookie Max-Age is 14 days", flags["max_age"] == str(14 * 24 * 3600))
     insecure = cookie_flags("rt=v; Path=/")
-    check("insecure cookie is detected as missing flags", not (insecure["httponly"] or insecure["secure"] or insecure["samesite"]))
-
-    # 7) 审计引用只暴露摘要前 8 位；三态宽限判定（并发重复 vs 重放）
-    digest = hash_token(token)
-    ref = token_ref(digest)
-    check("token_ref is hash8 prefix", ref == "hash8:" + digest[:8])
-    check("token_ref never carries the full digest", digest not in ref and len(ref) == 14)
-    check(
-        "grace decision only applies to used tokens",
-        isinstance(
-            _raised_by(
-                lambda: grace_decision(
-                    used_at=None, successor_used_at=None,
-                    now=now, grace_seconds=10,
-                )
-            ),
-            ValueError,
-        ),
-    )
-    check(
-        "used token, successor unused, 3s ago -> concurrent",
-        grace_decision(used_at=now - timedelta(seconds=3),
-                       successor_used_at=None, now=now, grace_seconds=10)
-        is GraceDecision.CONCURRENT,
-    )
-    check(
-        "used token, successor unused, exactly 10s -> concurrent",
-        grace_decision(used_at=now - timedelta(seconds=10),
-                       successor_used_at=None, now=now, grace_seconds=10)
-        is GraceDecision.CONCURRENT,
-    )
-    check(
-        "used token, successor unused, 10.5s ago -> replay",
-        grace_decision(used_at=now - timedelta(seconds=10.5),
-                       successor_used_at=None, now=now, grace_seconds=10)
-        is GraceDecision.REPLAY,
-    )
-    check(
-        "successor already used, 1s ago -> replay (grace does not apply)",
-        grace_decision(used_at=now - timedelta(seconds=1),
-                       successor_used_at=now - timedelta(seconds=0.5),
-                       now=now, grace_seconds=10) is GraceDecision.REPLAY,
-    )
-    check(
-        "successor already used long ago -> replay",
-        grace_decision(used_at=now - timedelta(days=2),
-                       successor_used_at=now - timedelta(days=2),
-                       now=now, grace_seconds=10) is GraceDecision.REPLAY,
-    )
-    # 顺序重放 vs 并发宽限的分界：继任一旦被使用，窗口内也必须是 REPLAY（AC1 优先于 AC2）
-    check(
-        "successor used 0.1s ago inside window -> replay, not concurrent",
-        grace_decision(used_at=now - timedelta(seconds=0.2),
-                       successor_used_at=now - timedelta(seconds=0.1),
-                       now=now, grace_seconds=10) is GraceDecision.REPLAY,
-    )
-    check(
-        "used_at in the future is never concurrent",
-        grace_decision(used_at=now + timedelta(seconds=5),
-                       successor_used_at=None, now=now, grace_seconds=10)
-        is GraceDecision.REPLAY,
+    case(
+        "case 6 refresh cookie: HttpOnly + Secure + SameSite=Strict + scoped Path",
+        [
+            ("HttpOnly present", flags["httponly"] is True),
+            ("Secure present", flags["secure"] is True),
+            ("SameSite is Strict", flags["samesite"].lower() == "strict"),
+            ("Path is scoped to the auth routes", flags["path"] == COOKIE_PATH),
+            ("Max-Age is 14 days", flags["max_age"] == str(14 * 86400)),
+            ("insecure cookie is detected", not (insecure["httponly"] or insecure["secure"] or insecure["samesite"])),
+        ],
     )
 
-    # 8) 轮换后的过期时间：14 天滑动与 30 天硬顶取早，且严格晚于被轮换的那一枚
-    tick = datetime(2026, 12, 10, 11, 39, 59, 365806, tzinfo=timezone.utc)
-    cap = absolute_session_expiry(tick, 30 * 24 * 3600)
-    check(
-        "same tick rotation moves expiry forward by 1s",
-        rotated_expiry(tick, tick + timedelta(days=14), cap, 14 * 24 * 3600)
-        == tick + timedelta(days=14, seconds=1),
-    )
-    check(
-        "no lift needed: expiry is exactly now + 14d",
-        rotated_expiry(tick, tick + timedelta(days=1), cap, 14 * 24 * 3600)
-        == tick + timedelta(days=14),
-    )
-    tight = tick + timedelta(seconds=2)
-    check(
-        "lift stops at the 30d session cap",
-        rotated_expiry(
-            tick, tick + timedelta(days=30), tight, 14 * 24 * 3600
-        ) == tight,
-    )
-    check(
-        "lift is at most one second",
-        rotated_expiry(tick, tick + timedelta(days=14), cap, 14 * 24 * 3600)
-        - (tick + timedelta(days=14)) <= timedelta(seconds=1),
-    )
-
-    failures = [name for name, ok in CHECKS if not ok]
-    for index, (name, ok) in enumerate(CHECKS, start=1):
-        print(f"[{'PASS' if ok else 'FAIL'}] {index:02d}. {name}")
-    print(f"\nRESULT: {'PASS' if not failures else 'FAIL'} ({len(CHECKS) - len(failures)}/{len(CHECKS)} checks)")
+    failures = [(name, check_name) for name, checks in CASES for check_name, ok in checks if not ok]
+    for index, (name, checks) in enumerate(CASES, start=1):
+        ok = all(value for _, value in checks)
+        print(f"[{'PASS' if ok else 'FAIL'}] {name} ({len(checks)} checks)")
+        for check_name, value in checks:
+            if not value:
+                print(f"       failed: {check_name}")
+    print(f"\nRESULT: {'PASS' if not failures else 'FAIL'} cases={len(CASES)}")
     return 0 if not failures else 1
 
 

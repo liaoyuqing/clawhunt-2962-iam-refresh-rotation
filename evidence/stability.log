@@ -1,11 +1,21 @@
-RUN 1 EXIT=0 54 passed, 3 skipped
-RUN 2 EXIT=0 54 passed, 3 skipped
-RUN 3 EXIT=0 54 passed, 3 skipped
-RUN 4 EXIT=0 54 passed, 3 skipped
-RUN 5 EXIT=0 54 passed, 3 skipped
-RUN 6 EXIT=0 54 passed, 3 skipped
-RUN 7 EXIT=0 54 passed, 3 skipped
-RUN 8 EXIT=0 54 passed, 3 skipped
-RUN 9 EXIT=0 54 passed, 3 skipped
-RUN 10 EXIT=0 54 passed, 3 skipped
-RESULT: PASS stable=10/10
+# stability log (r32)
+RUN 1 EXIT=0 58 passed, 5 skipped
+RUN 2 EXIT=0 58 passed, 5 skipped
+RUN 3 EXIT=0 58 passed, 5 skipped
+RUN 4 EXIT=0 58 passed, 5 skipped
+RUN 5 EXIT=0 58 passed, 5 skipped
+RUN 6 EXIT=0 58 passed, 5 skipped
+RUN 7 EXIT=0 58 passed, 5 skipped
+RUN 8 EXIT=0 58 passed, 5 skipped
+RESULT: PASS stable=8/8
+
+# full suite with PostgreSQL 16 + Redis 7 (each run uses its own schema, dropped afterwards)
+PG RUN 1 EXIT=0 63 passed (60.82s)
+PG RUN 2 EXIT=0 63 passed (60.88s)
+PG RUN 3 EXIT=0 63 passed (58.58s)
+PG RUN 4 EXIT=0 63 passed (64.58s)
+PG RESULT: PASS 4/4 runs green; residual redis keys after the runs: 0
+
+# targeted PostgreSQL runs of tests/test_ac2_concurrent.py (concurrent rotations)
+AC2 PG RUN 1..6 EXIT=0 9 passed each (16.45s 17.43s 17.88s 16.35s 20.17s 16.80s)
+AC2 PG RESULT: PASS 6/6

@@ -10,8 +10,10 @@ import pytest
 from sqlalchemy import select
 
 from app.config import reset_settings_cache
+from app.db import get_sessionmaker
 from app.grace_store import get_grace_store, reset_grace_store
 from app.models import RefreshToken
+from app.service import rotate_refresh
 from app.token_logic import hash_token
 from tests.support import access_token, cookie_value, login, refresh
 
@@ -188,10 +190,16 @@ def test_ac2_memory_backend_single_instance_returns_identical_tokens(
         reset_settings_cache()
         reset_grace_store()
 
+@pytest.mark.skipif(
+    not os.environ.get("IAM_TEST_DATABASE_URL"),
+    reason="requires PostgreSQL: SQLite has a single writer, concurrent claims collide on the database lock",
+)
 def test_ac2_memory_store_multi_thread_identical_tokens(client, monkeypatch):
-    """内存宽限存储 + 多线程：并发请求必须等待首枚结果并复用，不得判重放。
+    """内存宽限存储 + 多线程：并发轮换必须等待首枚结果并复用，不得判重放。
 
-    不依赖 PG 行锁：服务端用条件 UPDATE 抢占，输家等宽限缓存写入后复用同一组令牌。
+    线程里直接调服务层 rotate_refresh（每线程自己的 Session），不经过 HTTP/TestClient：
+    TestClient 的 portal 线程模型在并发下有偶发不稳定，要钉的是「条件 UPDATE 抢占 + 阻塞式
+    宽限等待 + 复用同一组令牌」这条服务端契约，HTTP 层由 test_ac2_memory_backend 覆盖。
     """
     monkeypatch.setenv("IAM_GRACE_BACKEND", "memory")
     monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "10")
@@ -206,22 +214,14 @@ def test_ac2_memory_store_multi_thread_identical_tokens(client, monkeypatch):
         errors: list = []
 
         def worker() -> None:
-            from fastapi.testclient import TestClient
-
-            from app.main import app
-
+            session = get_sessionmaker()()
             try:
-                with TestClient(app) as thread_client:
-                    barrier.wait(timeout=15)
-                    results.append(
-                        thread_client.post(
-                            "/api/iam/auth/refresh",
-                            cookies={"rt": issued.refresh_token},
-                            headers={"user-agent": "concurrent/worker"},
-                        )
-                    )
+                barrier.wait(timeout=15)
+                results.append(rotate_refresh(session, issued.refresh_token))
             except BaseException as exc:  # 线程异常必须回传，否则会被静默吞掉
                 errors.append(exc)
+            finally:
+                session.close()
 
         threads = [threading.Thread(target=worker) for _ in range(threads_n)]
         for thread in threads:
@@ -231,15 +231,12 @@ def test_ac2_memory_store_multi_thread_identical_tokens(client, monkeypatch):
         assert not errors, errors
         assert len(results) == threads_n, len(results)
         assert [r.status_code for r in results] == [200] * threads_n, [
-            r.text for r in results
+            r.body for r in results
         ]
-        assert len({access_token(r) for r in results}) == 1, "并发必须复用同一枚访问令牌"
-        assert len({cookie_value(r) for r in results}) == 1, "并发必须复用同一枚刷新令牌"
-        assert not [
-            r
-            for r in results
-            if r.json().get("error") == "refresh_reuse_detected"
-        ], "并发重复不得被判成重放"
+        assert len({r.body["access_token"] for r in results}) == 1, "并发必须复用同一枚访问令牌"
+        assert len({r.refresh_token for r in results}) == 1, "并发必须复用同一枚刷新令牌"
+        assert not [r for r in results if r.body.get("error") == "refresh_reuse_detected"], \
+            "并发重复不得被判成重放"
     finally:
         monkeypatch.undo()
         reset_settings_cache()

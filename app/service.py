@@ -1,7 +1,6 @@
 """会话签发、刷新轮换、重放检测与 10 秒并发宽限。"""
 from __future__ import annotations
 
-import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -256,14 +255,12 @@ def _grace_response(
 
 
 def _wait_for_grace(store, key: str, timeout_seconds: float) -> dict | None:
-    """并发重复请求等第一枚请求把结果写进宽限缓存；等待上限与宽限窗口同宽。"""
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        payload = store.get(key)
-        if payload:
-            return payload
-        time.sleep(0.04)
-    return None
+    """并发重复请求等第一枚请求把结果写进宽限缓存；等待上限与宽限窗口同宽。
+
+    阻塞语义由存储后端提供（内存后端用 Event、Redis 后端用 `BLPOP`），这里不做定间隔轮询：
+    轮询既有 40ms 的时间偏斜，也会在长窗口下白烧 CPU。
+    """
+    return store.wait(key, timeout_seconds)
 
 
 def _reuse(
@@ -416,18 +413,28 @@ def _claim(db: Session, row: RefreshToken, now: datetime) -> bool:
     return claim.first() is not None
 
 
-def _successor_used_at(db: Session, row: RefreshToken) -> datetime | None:
+def _successor_used_at(
+    db: Session, row: RefreshToken, *, lock: bool = False
+) -> datetime | None:
     """按 parent_id 实时派生「继任令牌是否已被使用」：表里不存继任列。
 
     继任行由轮换事务写入 parent_id=当前行 id；查的是列而不是 ORM 实体，
     避免本会话 identity map 里的旧值影响判定。
+
+    lock=True 时用 SELECT … FOR UPDATE 在同一事务里取快照：判重放与吊销写在同一事务，
+    PG 下继任行的使用者要等本事务提交才能改它，判定不会与继任者的写入交错。
+    SQLite 没有行锁，with_for_update() 被方言忽略；它本来就是单写者模型，
+    写事务天然串行，语义等价。
     """
-    return db.scalar(
+    stmt = (
         select(RefreshToken.used_at)
         .where(RefreshToken.parent_id == row.id)
         .order_by(RefreshToken.issued_at.desc())
         .limit(1)
     )
+    if lock:
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt)
 
 
 def _rotation_lost(
@@ -463,6 +470,9 @@ def _rotation_lost(
                 db, store, key, cached, token_hash=digest,
                 ip=ip, user_agent=user_agent, now=now,
             )
+    else:
+        # 下一步要写吊销：重读继任状态并持行锁到本事务提交，避免判定与写入之间被插队。
+        successor_used_at = _successor_used_at(db, source, lock=True)
     reason = (
         "replay_after_successor_used"
         if successor_used_at
@@ -514,7 +524,8 @@ def rotate_refresh(
 
     session_row = db.get(AuthSession, row.session_id)
     used = row.used_at is not None
-    successor_used_at = _successor_used_at(db, row) if used else None
+    # 判重放要在同一事务里拿继任行的加锁快照：判定与随后的吊销写在一个事务，中间不留缝隙。
+    successor_used_at = _successor_used_at(db, row, lock=True) if used else None
     grace_window_open = used and (
         grace_decision(
             used_at=row.used_at,
@@ -548,6 +559,9 @@ def rotate_refresh(
     outcome = decide_refresh(state)
 
     if outcome == OUTCOME_IN_PROGRESS:
+        # 判定只读且已完成：先结束这个只读事务、释放继任行的 FOR UPDATE，再阻塞等首请求写结果，
+        # 否则会把继任令牌自己的轮换挡在锁外最长一个宽限窗口。
+        db.rollback()
         cached = _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
         if cached and cached.get("refresh_token"):
             return _grace_response(

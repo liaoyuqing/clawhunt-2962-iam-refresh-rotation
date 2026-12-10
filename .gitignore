@@ -7,8 +7,11 @@ __pycache__/
 .env.*
 !.env.example
 *.log
+*.zip
+!artifacts/*.zip
 !evidence/*.txt
 !evidence/stability.log
+!evidence/offline-bundle.log
 .coverage
 *.db
 *.db-wal

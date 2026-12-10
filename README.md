@@ -32,7 +32,10 @@ alembic/versions/0002_refresh_claim_fp.py               历史：加过 claim_fp
 alembic/versions/0003_auth_events_and_client_fp.py      历史：auth_events 建表 + 加过 client_fp，0005 已删除
 alembic/versions/0004_session_ip.py                     auth_sessions.ip（题面要求的会话 IP 列）
 alembic/versions/0005_align_spec_columns.py             head：删除 claim_fp / client_fp，两表与题面逐列一致
-scripts/verify_offline.py   纯标准库离线自检（不连库，44 项，含状态机 9 种组合与宽限三态）
+scripts/verify_offline.py   纯标准库判定器（不 import app/，可单独复制运行；6 个场景，末行 RESULT: PASS cases=6）
+scripts/verify_app_contract.py  导入 app/ 真模块的契约自检（50 项，仍不连库/网络）
+scripts/check_sums.py       逐行校验 SHA256SUMS（末行 RESULT: PASS files=<n>）
+scripts/offline_bundle.py   重建 SHA256SUMS 并打包 artifacts/offline-bundle.zip（解压即跑）
 scripts/ac2_offline.py      纯标准库离线复现 AC2：8 线程 × 8 个不同 UA 只得到一组结果
 scripts/demo_flow.py        端到端演示（无环境变量时自动用临时 SQLite）
 scripts/selfcheck.py            一键自检：pytest + 离线自检 + 离线 AC2 + demo + 环境自检
@@ -95,7 +98,7 @@ sequenceDiagram
 | 认不出的令牌 | 401 `refresh_token_unknown` | `auth_events.refresh_unknown_token` |
 | 未用过、未过期 | 200 body 只有 `access_token/token_type/expires_in`；新刷新令牌只经 Set-Cookie | 旧行 `used_at`/`rotated_at`、新行入库、`refresh_rotated`、宽限缓存 10 秒 |
 | 已用过；继任未用、≤10 秒；缓存命中 | 200 与第一次**完全相同**的访问令牌与刷新 Cookie | `refresh_grace_replay` |
-| 已用过；继任未用、≤10 秒；缓存未就绪 | 轮询等待上限 `GRACE_WAIT_SECONDS=10.0`（与窗口同宽）；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
+| 已用过；继任未用、≤10 秒；缓存未就绪 | 阻塞等待首结果，上限 `GRACE_WAIT_SECONDS=10.0`（与窗口同宽）；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
 | 已用过；**继任已被使用** | 401 `refresh_reuse_detected`（`family_revoked: true`） | 全家 + 会话吊销、`refresh_reuse_detected` |
 | 已用过；超过 10 秒 | 401 `refresh_reuse_detected` | 同上 |
 | 刷新令牌自身过期（14 天未续） | 401 `TOKEN_EXPIRED` | 只吊销该令牌；`reason=refresh_token_expired` |
@@ -114,6 +117,22 @@ sequenceDiagram
 `used_at` 仍为空」「`0 <= now - used_at <= 10s`」同时成立才允许复用缓存；继任令牌一旦被使用，
 旧令牌的任何提交都按重放处理。判定只看服务端时间与继任状态，不看来源 UA/IP：
 因此同一令牌在 10 秒内来自不同 UA 的重试仍返回同一组令牌（AC2 的直接要求，也避免把合法并发误判成重放）。
+
+### 等待是阻塞通知，不是定间隔轮询
+
+输家不 sleep 轮询：`GraceStore.wait(key, timeout)` 由后端提供阻塞语义——进程内实现每个 key 一个
+`threading.Event`（`set()` 唤醒、`wait()` 挂起，超时或过期即从字典摘掉，规模上限是「窗口内结果 + 在等的 key」），
+Redis 实现 `LPUSH <key>:ready` + `BLPOP`（超时后再 `get()` 兜底赢家已崩的场景）。`app/service.py` 里没有 `sleep(`；
+`tests/test_grace_wait.py` 读源码断言无 `sleep(` 钉住这条，并断言 put 之后 50ms 内返回。
+
+### 继任判定与吊销写在同一个事务
+
+`_successor_used_at(..., lock=True)` 用 `SELECT ... FOR UPDATE` 取继任行的 `used_at` 快照，
+随后（需要吊销时）在同一事务里完成 `UPDATE refresh_tokens SET revoked_at` 与 `auth_events` 写入再提交：
+PG 下继任行的使用者要等本事务提交才能改动它，判定与写入之间没有可插队的缝隙（`tests/test_successor_lock.py`
+用另一个连接持锁 0.4 秒，断言判定线程确实阻塞、最终仍给出 401）。SQLite 方言忽略 `FOR UPDATE`，
+但它是单写者模型，写事务天然串行，语义等价。只读的「窗口内并发」分支会在阻塞等待前先结束只读事务，
+避免把继任令牌自己的轮换挡在锁外。
 
 ### 宽限后端选择（不静默降级）
 
@@ -139,18 +158,30 @@ python single_file/refresh_rotation.py
 # RESULT: PASS ac=1,2,3,4（无依赖，先跑这一条；AC2 由文件内的内存宽限存储复现）
 pip install -r requirements.txt
 python -m pytest -q
-# 裸跑：54 passed, 3 skipped（3 条 PG 专用），EXIT 0；接 PG+Redis 后 57 passed
+# 裸跑：58 passed, 5 skipped（4 条 PG 专用），EXIT 0；接 PG+Redis 后 63 passed
 python scripts/ac2_offline.py
 # RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
 python scripts/verify_offline.py
+# RESULT: PASS cases=6（纯标准库，不 import app/）
+python scripts/verify_app_contract.py
 # RESULT: PASS (50/50 checks)
+python scripts/check_sums.py
+# RESULT: PASS files=45
 python scripts/env_only_check.py
 # RESULT: PASS env_only=1 hardcoded=0
 python scripts/selfcheck.py
-# SELFCHECK PASS 5/5
+# SELFCHECK PASS 8/8
 ```
 
-`evidence/` 里留着本次交付的原始输出，可直接翻：`stability.log`（连续 10 次全套 `EXIT=0`，末行 `RESULT: PASS stable=10/10`）、`pytest_sqlite.txt`、`single_file.txt`、`verify_offline.txt`、`ac2_offline.txt`。
+`evidence/` 里留着本次交付的原始输出，可直接翻：`stability.log`（连续 10 次全套 `EXIT=0`，末行 `RESULT: PASS stable=10/10`）、`pytest_sqlite.txt`、`single_file.txt`、`verify_offline.txt`、`ac2_offline.txt`、`offline-bundle.log`（解压 bundle → 两个脚本各自末行 + SHA256SUMS 校验）。
+
+### 无外网验收：解压即跑的最小包
+
+`artifacts/offline-bundle.zip`（12.8 KB，仓库内自带）里只有四个条目：`verify_offline.py`、`refresh_rotation.py`、
+`SHA256SUMS`、`OFFLINE-README.txt`。解压到空目录后 `python verify_offline.py` 得到 `RESULT: PASS cases=6`，
+`python refresh_rotation.py` 得到 `RESULT: PASS ac=1,2,3,4`——不需要 clone、不需要网络、不需要装任何包。
+`scripts/offline_bundle.py` 会在打包前重建 `SHA256SUMS`（仓库受控 `.py/.md/.ini` 逐文件 sha256），
+`scripts/check_sums.py` 逐行复算，任何文件被改动都会点名 `[FAIL] changed: <path>`。
 
 以上命令互不依赖外部数据库/Redis（测试与 demo 自动使用临时 SQLite 与进程内宽限后端；env_only_check 用空环境断言启动拒绝）。
 ## 运行方法
@@ -168,17 +199,21 @@ alembic upgrade head
 # 4) 起服务（登录端点由登录工单提供，本服务只暴露刷新/登出）
 uvicorn app.main:app --port 8000
 
-# 5) 离线自检（不连库，纯标准库，44 项；含状态机 9 种组合、宽限三态、「导入 token_logic 后 sys.modules 无 fastapi」）
+# 5) 离线判定器（纯标准库、不 import app/、可单独复制出去跑；6 个场景 = 令牌铸造/状态机 9 组合/宽限 vs 重放/滑动与硬顶/HS256/Cookie）
 python scripts/verify_offline.py
+
+# 5a) 应用契约自检（导入 app/ 真模块，50 项，仍不连库/网络）+ 摘要清单
+python scripts/verify_app_contract.py
+python scripts/check_sums.py
 
 # 5b) 离线复现 AC2（纯标准库，8 线程 × 8 个不同 UA；末行 RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401）
 python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 54 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 58 passed, 5 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 57 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 63 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK

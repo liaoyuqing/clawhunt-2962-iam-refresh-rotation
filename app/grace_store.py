@@ -1,6 +1,6 @@
 """10 秒并发宽限的缓存层。
 
-生产固定用 Redis（`SET NX PX` 取轮换锁 + `PX` 暂存那组新令牌）；
+生产固定用 Redis（`SET NX PX` 取轮换锁 + `PX` 暂存那组新令牌，`LPUSH`/`BLPOP` 做就绪通知）；
 Redis 不可用时启动即失败，绝不静默降级到进程内存——那会悄悄破坏多实例的并发保证。
 只有显式设置 `IAM_GRACE_BACKEND=memory` 才启用内存实现（单实例/演示用途）并打印 WARNING。
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -36,12 +37,19 @@ def lock_key(prefix: str, token_hash: str) -> str:
     return f"{prefix}lock:{token_hash}"
 
 
+def ready_key(key: str) -> str:
+    """就绪通知频道：`LPUSH` 一次代表「结果已落库」，`BLPOP` 阻塞到它出现。"""
+    return f"{key}:ready"
+
+
 class GraceStore(Protocol):
     backend: str
 
     def get(self, key: str) -> dict | None: ...
 
     def set(self, key: str, payload: dict, ttl_seconds: float) -> None: ...
+
+    def wait(self, key: str, timeout_seconds: float) -> dict | None: ...
 
     def acquire_lock(self, key: str, ttl_ms: int) -> str | None: ...
 
@@ -80,11 +88,29 @@ class RedisGraceStore:
         return value if isinstance(value, dict) else None
 
     def set(self, key: str, payload: dict, ttl_seconds: float) -> None:
+        ttl = max(1, int(round(float(ttl_seconds))))
         self._client.setex(
             key,
-            max(1, int(round(float(ttl_seconds)))),
+            ttl,
             json.dumps(payload, ensure_ascii=False),
         )
+        # 就绪通知：`BLPOP` 的等待者一收到就醒来读结果；TTL 覆盖整个窗口，避免信号键堆积。
+        notify = ready_key(key)
+        pipe = self._client.pipeline()
+        pipe.rpush(notify, "1")
+        pipe.expire(notify, ttl + 1)
+        pipe.execute()
+
+    def wait(self, key: str, timeout_seconds: float) -> dict | None:
+        """阻塞等到首请求把结果写进来；`BLPOP` 醒来或超时后读一次结果。"""
+        payload = self.get(key)
+        if payload is not None:
+            return payload
+        # BLPOP 只接受整数秒；向上取整，最短 1 秒，正好覆盖 10 秒宽限窗口。
+        timeout = max(1, int(math.ceil(float(timeout_seconds))))
+        self._client.blpop([ready_key(key)], timeout=timeout)
+        # 超时返回 None 也再读一次：赢家可能在本端 BLPOP 之前就写完并退出。
+        return self.get(key)
 
     def acquire_lock(self, key: str, ttl_ms: int) -> str | None:
         holder = uuid.uuid4().hex
@@ -105,6 +131,11 @@ class MemoryGraceStore:
         self._values: dict[str, tuple[float, dict]] = {}
         self._locks: dict[str, tuple[float, str]] = {}
         self._mutex = threading.Lock()
+        # 每个 key 一个 Event：等待者阻塞在 Event 上，put 成功即唤醒，不做定间隔轮询。
+        # 条目在 get/wait 发现已过期时从字典摘掉，等待者离开也随之摘掉，
+        # 因此字典规模上限 = 同时存在的「窗口内结果 + 正在等待的 key」数量，
+        # 不会随令牌总数增长；单实例内存后端仅用于演示与测试。
+        self._ready: dict[str, threading.Event] = {}
 
     def get(self, key: str) -> dict | None:
         now = time.monotonic()
@@ -115,6 +146,7 @@ class MemoryGraceStore:
             expires_at, payload = item
             if expires_at <= now:
                 self._values.pop(key, None)
+                self._ready.pop(key, None)
                 return None
             return payload
 
@@ -124,6 +156,22 @@ class MemoryGraceStore:
                 time.monotonic() + max(0.05, float(ttl_seconds)),
                 payload,
             )
+            event = self._ready.setdefault(key, threading.Event())
+        event.set()  # 锁外唤醒，避免等待者在持锁时被调度
+
+    def wait(self, key: str, timeout_seconds: float) -> dict | None:
+        """阻塞等到结果落库或超时；命中返回结果，超时返回 None。"""
+        payload = self.get(key)
+        if payload is not None:
+            return payload
+        with self._mutex:
+            event = self._ready.setdefault(key, threading.Event())
+        event.wait(max(0.0, float(timeout_seconds)))  # 无忙轮询：线程挂起直到 put 唤醒
+        payload = self.get(key)
+        if payload is None:
+            with self._mutex:  # 无人写入且已超时：摘掉 Event，避免字典随 key 增长
+                self._ready.pop(key, None)
+        return payload
 
     def acquire_lock(self, key: str, ttl_ms: int) -> str | None:
         now = time.monotonic()
