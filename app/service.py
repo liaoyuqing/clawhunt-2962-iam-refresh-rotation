@@ -372,8 +372,8 @@ def _expire_session(
 def _claim(db: Session, row: RefreshToken, now: datetime, claim_fp: str) -> bool:
     """原子抢占轮换权：同一语句同时要求 used_at 为空且未过期。
 
-    写入 used_at / rotated_at / claim_fp（首次使用时的客户端指纹），RETURNING 有行即首次轮换；
-    无返回行可能是已被用过（三态判定），也可能是刚好过期（expires_at 条件不满足）。
+    写入 used_at / rotated_at / claim_fp（首次使用时的客户端指纹，仅作审计，不参与任何判定），
+    RETURNING 有行即首次轮换；无返回行可能是已被用过（三态判定），也可能是刚好过期。
     """
     claim = db.execute(
         update(RefreshToken)
@@ -406,9 +406,9 @@ def _successor_used_at(db: Session, row: RefreshToken) -> datetime | None:
 
 def _rotation_lost(
     db: Session, store, *, row: RefreshToken, digest: str, key: str,
-    client_fp: str, ip: str | None, user_agent: str | None, now: datetime,
+    ip: str | None, user_agent: str | None, now: datetime,
 ) -> RefreshResult:
-    """抢锁失败：仅当继任者未使用、窗口内且客户端指纹相同，才复用赢家那组令牌。"""
+    """抢锁失败：仅当继任者未使用且在窗口内，才复用赢家那组令牌。"""
     db.rollback()
     fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
     if fresh is not None and fresh.claim_fp is None:
@@ -420,14 +420,12 @@ def _rotation_lost(
     # 输家可能等过赢家提交；用请求进入后最新的时刻算窗口，避免 now < rotated_at 造成负 delta。
     now = max(now, utcnow())
     successor_used_at = _successor_used_at(db, source)
-    same_client = bool(source.claim_fp and source.claim_fp == client_fp)
     tristate = (
         grace_decision(
             used_at=source.used_at,
             successor_used_at=successor_used_at,
             now=now,
             grace_seconds=get_settings().refresh_grace_seconds,
-            same_client=same_client,
         )
         if source.used_at is not None
         else GraceDecision.REPLAY
@@ -442,7 +440,7 @@ def _rotation_lost(
     reason = (
         "replay_after_successor_used"
         if successor_used_at
-        else ("client_fingerprint_mismatch" if not same_client else "lost_rotation_race")
+        else ("grace_cache_miss" if tristate is GraceDecision.CONCURRENT else "replay_after_grace_window")
     )
     return _reuse(
         db, token_hash=digest, org_id=source.org_id, session_id=source.session_id,
@@ -460,7 +458,7 @@ def rotate_refresh(
     user_agent: str | None = None,
     now: datetime | None = None,
 ) -> RefreshResult:
-    """刷新入口：同客户端指纹且窗口内复用结果；否则轮换；已用过的令牌按重放吊销全家。"""
+    """刷新入口：窗口内并发重复复用结果；否则轮换；已用过的令牌按重放吊销全家。"""
     settings = get_settings()
     store = get_grace_store()
     now = now or utcnow()
@@ -492,14 +490,12 @@ def rotate_refresh(
     session_row = db.get(AuthSession, row.session_id)
     used = row.used_at is not None
     successor_used_at = _successor_used_at(db, row) if used else None
-    same_client = bool(used and row.claim_fp and row.claim_fp == client_fp)
     grace_window_open = used and (
         grace_decision(
             used_at=row.used_at,
             successor_used_at=successor_used_at,
             now=now,
             grace_seconds=settings.refresh_grace_seconds,
-            same_client=same_client,
         )
         is GraceDecision.CONCURRENT
     )
@@ -613,7 +609,6 @@ def rotate_refresh(
                 row=row,
                 digest=digest,
                 key=key,
-                client_fp=client_fp,
                 ip=ip,
                 user_agent=user_agent,
                 now=now,

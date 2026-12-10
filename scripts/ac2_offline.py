@@ -218,7 +218,6 @@ def rotate(
         successor_used_at=successor_used_at(conn, row),
         now=utcnow(),
         grace_seconds=GRACE_SECONDS,
-        same_client=row["claim_fp"] == client_fp,
     )
     if decision is GraceDecision.CONCURRENT:
         cached = store.wait(key, CACHE_WAIT_SECONDS)
@@ -239,7 +238,8 @@ def _check_concurrent(path: str, seed: dict) -> tuple[list[dict], MemoryGraceSto
         conn = connect(path)
         try:
             barrier.wait(timeout=15)
-            results[index] = rotate(conn, store, seed["raw"], CLIENT_FP)
+            # 每个线程用自己的指纹（写入 claim_fp 只作审计），判定不得因此分叉
+            results[index] = rotate(conn, store, seed["raw"], f"{index:02d}" * 16)
         finally:
             conn.close()
 
@@ -330,7 +330,7 @@ def main() -> int:
         print(f"RESULT: FAIL failed={len(failures)}")
         return 1
     print(
-        f"RESULT: PASS concurrent={CONCURRENCY} distinct_pairs=1"
+        f"RESULT: PASS concurrent={CONCURRENCY} distinct_fp={CONCURRENCY} distinct_pairs=1"
         " replay_before_use=200 replay_after_use=401"
     )
     return 0

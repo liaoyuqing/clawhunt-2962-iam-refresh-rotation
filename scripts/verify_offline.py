@@ -199,13 +199,6 @@ def main() -> int:
         is GraceDecision.CONCURRENT,
     )
     check(
-        "used token, 3s ago, different client -> replay",
-        grace_decision(used_at=now - timedelta(seconds=3),
-                       successor_used_at=None, now=now, grace_seconds=10,
-                       same_client=False)
-        is GraceDecision.REPLAY,
-    )
-    check(
         "used token, successor unused, exactly 10s -> concurrent",
         grace_decision(used_at=now - timedelta(seconds=10),
                        successor_used_at=None, now=now, grace_seconds=10)

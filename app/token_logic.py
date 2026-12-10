@@ -108,25 +108,21 @@ def grace_decision(
     successor_used_at: datetime | None,
     now: datetime,
     grace_seconds: float,
-    same_client: bool = True,
 ) -> GraceDecision:
-    """宽限判定，四条全部由服务端可得，顺序即安全优先级：
+    """宽限判定，三个输入全部由服务端可得，顺序即安全优先级：
 
     1) 继任令牌已被使用 -> REPLAY（旧令牌立即算重放，10 秒窗口不再豁免）；
-    2) 请求来源指纹与首次使用不一致 -> REPLAY（偷到旧令牌也不能复用结果）；
-    3) 已用过且 now - used_at 不超过宽限秒数 -> CONCURRENT（返回当时那组令牌）；
-    4) 其余（超出窗口 / 没有使用时间戳）-> REPLAY。
+    2) 已用过且 0 <= now - used_at <= 宽限秒数 -> CONCURRENT（返回当时那组令牌）；
+    3) 其余（超出窗口 / 没有使用时间戳）-> REPLAY。
 
     successor_used_at 不是表里的列，由调用方按 parent_id 查继任行实时派生；本函数只处理
-    「已用过」的令牌，从未使用过的令牌由 decide_refresh 直接放行轮换。不读取任何自定义
-    请求头：same_client 来自服务端连接信息与 UA 派生的 client_fingerprint。
+    「已用过」的令牌，从未使用过的令牌由 decide_refresh 直接放行轮换。判定只看服务端时间与
+    继任状态，不看请求来源：同一令牌 10 秒内重复提交就是并发，客户端指纹只写库做审计。
     """
     if successor_used_at is not None:
         return GraceDecision.REPLAY
     if used_at is None:
         raise ValueError("grace_decision applies only to used refresh tokens")
-    if not same_client:
-        return GraceDecision.REPLAY
     delta = (now - used_at).total_seconds()
     if 0 <= delta <= grace_seconds:
         return GraceDecision.CONCURRENT

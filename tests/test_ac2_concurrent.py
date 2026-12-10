@@ -37,6 +37,7 @@ def test_ac2_two_concurrent_refresh_requests_get_identical_tokens(client, db):
             results[name] = thread_client.post(
                 "/api/iam/auth/refresh",
                 cookies={"rt": issued.refresh_token},
+                headers={"user-agent": f"worker/{name}"},  # 两端指纹不同，也必须拿到同一组
             )
 
     threads = [threading.Thread(target=worker, args=(f"t{i}",)) for i in range(2)]

@@ -1,4 +1,4 @@
-"""refresh_tokens.claim_fp：宽限绑定首次轮换请求的来源指纹
+"""refresh_tokens.claim_fp：首次轮换请求的来源指纹（只作审计）
 
 Revision ID: 0002_refresh_claim_fp
 Revises: 0001_iam_sessions

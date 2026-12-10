@@ -109,12 +109,9 @@ def rotate(conn, store, raw, ip, ua, *, now=None):
     child = conn.execute("select used_at from refresh_tokens where parent_id=? limit 1",
                          (row["id"],)).fetchone()
     succ_used = child is not None and child["used_at"] is not None
-    same_client = bool(row["claim_fp"]) and row["claim_fp"] == fp
     delta = (now - used).total_seconds() if used else -1
     if succ_used:
         return replay(conn, row, now, "replay_after_successor_used")
-    if not same_client:
-        return replay(conn, row, now, "client_fingerprint_mismatch")
     if not 0 <= delta <= GRACE:
         return replay(conn, row, now, "replay_after_grace_window")
     cached = store.get(digest)
@@ -143,7 +140,8 @@ def main():
     _, raw2 = mint(c2, ip, ua)
     t1 = utcnow()
     first = rotate(c2, store, raw2, ip, ua, now=t1)
-    dup = rotate(c2, store, raw2, ip, ua, now=t1 + timedelta(seconds=1))
+    # 第二次来源不同（UA 变、指纹不同）：仍在 10 秒内，必须拿到同一组令牌
+    dup = rotate(c2, store, raw2, ip, "single-file/2.0", now=t1 + timedelta(seconds=1))
     same = first["cookies"] == dup["cookies"]
     body_text = json.dumps(first["body"])
     no_token = not any(t in body_text for t in first["cookies"].values())

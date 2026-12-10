@@ -108,6 +108,7 @@ class RefreshToken(Base):
         ForeignKey("refresh_tokens.id", ondelete="SET NULL"), nullable=True
     )
     rotated_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    # 审计字段：首次使用时的客户端指纹（32 位摘要），不参与宽限或重放判定。
     claim_fp: Mapped[str | None] = mapped_column(String(32), nullable=True)
     issued_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), nullable=False, server_default=func.now(), default=_utcnow

@@ -4,7 +4,8 @@
 
 会员空间平台的身份底座：一次登录对应一条会话（`auth_sessions`），会话下挂一条刷新令牌家族（`refresh_tokens`）。
 刷新接口每次把刷新令牌换新（一次性使用）；旧令牌被重放时立刻吊销整个家族与会话，并记审计事件。
-10 秒内的并发重复请求（同一个旧令牌、同一客户端指纹、继任令牌尚未被使用）不会误判为重放，而是拿到同一组新令牌。
+10 秒内的并发重复请求（同一个旧令牌、继任令牌尚未被使用）不会误判为重放，而是拿到同一组新令牌；
+宽限只看服务端时间窗与继任状态，不绑定客户端指纹（指纹只写库做审计）。
 
 ## 技术栈
 
@@ -27,10 +28,10 @@ app/
   service.py       签发会话、条件更新抢占、轮换、重放吊销、事件落库
   routes.py        /api/iam/auth/* 路由
 alembic/versions/0001_auth_sessions_refresh_tokens.py   建表迁移（含索引与约束）
-alembic/versions/0002_refresh_claim_fp.py               给 refresh_tokens 加 claim_fp（宽限绑定客户端指纹）
+alembic/versions/0002_refresh_claim_fp.py               给 refresh_tokens 加 claim_fp（审计：首次轮换的来源指纹）
 alembic/versions/0003_auth_events_and_client_fp.py      auth_events 建表 + auth_sessions.client_fp（不存 IP 原文）
 alembic/versions/0004_session_ip.py                     auth_sessions.ip（只存 /24 或 /48 掩码）
-scripts/verify_offline.py   纯标准库离线自检（不连库，47 项）
+scripts/verify_offline.py   纯标准库离线自检（不连库，46 项）
 scripts/ac2_offline.py      纯标准库离线复现 AC2：8 线程同令牌并发只得到一组结果
 scripts/demo_flow.py        端到端演示（无环境变量时自动用临时 SQLite）
 scripts/selfcheck.py            一键自检：pytest + 离线自检 + 离线 AC2 + demo + 环境自检
@@ -44,7 +45,7 @@ single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/r
 | 表 | 关键列 | 说明 |
 | --- | --- | --- |
 | `auth_sessions` | `id`(=sid)、`org_id`、`user_id`、`device_label`、`ip`(掩码)、`client_fp`、`user_agent`、`amr`、`created_at`、`last_seen_at`、`expires_at`(=created_at+30d)、`revoked_at`、`revoke_reason` | 一条登录一条会话；`id` 即访问令牌里的 `sid`；`expires_at` 登录时一次写定，刷新不延长；`ip` 只存 `203.0.113.0/24` 或 IPv6 `/48` 前缀，原文不落库 |
-| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`rotated_at`、`claim_fp`、`issued_at`、`expires_at`、`used_at`、`revoked_at` | 只存摘要；继任行用 `parent_id` 指向旧行；`expires_at` 每次轮换取 `min(now+14d, session.expires_at)`；`claim_fp` 是首次轮换时的客户端指纹（服务端由 IP/UA 派生，不存 IP/UA 原文）；「继任是否已用」运行期按 `parent_id` 派生 |
+| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`rotated_at`、`claim_fp`、`issued_at`、`expires_at`、`used_at`、`revoked_at` | 只存摘要；继任行用 `parent_id` 指向旧行；`expires_at` 每次轮换取 `min(now+14d, session.expires_at)`；`claim_fp` 是首次轮换时的客户端指纹，**只作审计、不参与任何判定**（服务端由 IP/UA 派生，不存原文）；「继任是否已用」运行期按 `parent_id` 派生 |
 | `auth_events` | `event_type`、`session_id`、`family_id`、`detail`(JSONB)、`created_at` | 审计流水；`detail` 里只放 id、`token_ref`（`hash8:<摘要前 8 位>`）、`reason`，不落 IP/UA 原文 |
 
 三张表都带 `id`(UUID) / `org_id` / `created_at` / `updated_at` / `deleted_at`（`auth_events` 为事件表，按约定保留 `org_id`/`created_at`/`updated_at`）。
@@ -77,10 +78,10 @@ POST /api/iam/auth/refresh  (Cookie: rt=R0；客户端指纹由服务端从连�
   |
   +-- R0.used_at 非空 ----> 三态判定：
        |   R1 未用过 (parent_id=R0.id -> used_at IS NULL) 且 0 <= now - used_at <= 10s
-       |   且 claim_fp == 当前客户端指纹                             -> duplicate
+       |                                                              -> duplicate
        |        -> 等/读 Redis 里赢家那组结果，原样返回（不判重放）
        |   R1 已被使用 (parent_id 指向的行 used_at 非空)                      -> replay
-       |   客户端指纹不同 / now - used_at > 10s                              -> replay
+       |   now - used_at > 10s（或已是继任已被使用的旧令牌）                  -> replay
        |
        +--> replay：401 refresh_reuse_detected
             +--> 该 family 全部 refresh_tokens.revoked_at 置位
@@ -103,9 +104,8 @@ T0 + 30 天 ----> 会话硬顶：任何刷新都 401 SESSION_EXPIRED，并吊销
 | 没带 Cookie | 401 `refresh_token_missing` | 无 |
 | 认不出的令牌 | 401 `refresh_token_unknown` | `auth_events.refresh_unknown_token` |
 | 未用过、未过期 | 200 body 只含 `rotated/expires_at/session_expires_at/family_id`；新 access/refresh 只经 Set-Cookie | 旧行 `used_at`/`rotated_at`/`claim_fp`、新行入库、`refresh_rotated`、宽限缓存 10 秒 |
-| 已用过；继任未用、≤10 秒、客户端指纹相同；缓存命中 | 200 与第一次**完全相同**的 Cookie 与元数据 body | `refresh_grace_replay` |
-| 已用过；继任未用、≤10 秒、客户端指纹相同；缓存未就绪 | 最多等 3 秒；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
-| 已用过；客户端指纹与首次轮换不同 | 401 `refresh_reuse_detected` | 全家 + 会话吊销；`reason=client_fingerprint_mismatch` |
+| 已用过；继任未用、≤10 秒；缓存命中 | 200 与第一次**完全相同**的 Cookie 与元数据 body | `refresh_grace_replay` |
+| 已用过；继任未用、≤10 秒；缓存未就绪 | 最多等 3 秒；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
 | 已用过；**继任已被使用** | 401 `refresh_reuse_detected`（`family_revoked: true`） | 全家 + 会话吊销、`refresh_reuse_detected` |
 | 已用过；超过 10 秒 | 401 `refresh_reuse_detected` | 同上 |
 | 刷新令牌自身过期（14 天未续） | 401 `TOKEN_EXPIRED` | 只吊销该令牌；`reason=refresh_token_expired` |
@@ -140,10 +140,10 @@ iam_access=<HS256 紧凑令牌>; Path=/api/iam; Max-Age=900; HttpOnly; Secure; S
 3. **10 秒结果缓存**：赢家把「新 access + 新 refresh」整组写进 Redis，输家在窗口内读到同一组值。
 
 关键约束：**宽限不是幂等**。输家必须再判一次——只有「继任行经 `parent_id` 查出来的
-`used_at` 仍为空」「`0 <= now - used_at <= 10s`」「`claim_fp` 与当前客户端指纹相同」同时成立
-才允许复用缓存。继任令牌一旦被使用，或客户端指纹不同，旧令牌的任何提交都必须按重放处理。
-指纹绑定堵住了「攻击者拿到旧令牌，在 10 秒内从另一来源抢先重放也能复用结果」的绕过路径；
-判定不读取任何自定义请求头，四个条件全部由服务端取得。
+`used_at` 仍为空」「`0 <= now - used_at <= 10s`」同时成立才允许复用缓存；继任令牌一旦被使用，
+旧令牌的任何提交都按重放处理。判定只看服务端时间与继任状态，**不绑定客户端指纹**
+（`claim_fp` 只在抢占时写入、供审计）；因此同一令牌在 10 秒内来自不同 UA/IP 的重试
+仍返回同一组令牌，这是 AC2 的直接要求，也避免把合法并发误判成重放。
 
 ### 宽限后端选择（不静默降级）
 
@@ -171,9 +171,9 @@ pip install -r requirements.txt
 python -m pytest -q
 # 判据是 EXIT 0 与 0 failed（条数随 commit 变化，本正文对应 commit 的实测见下）
 python scripts/ac2_offline.py
-# RESULT: PASS concurrent=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
+# RESULT: PASS concurrent=8 distinct_fp=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
 python scripts/verify_offline.py
-# RESULT: PASS (47/47 checks)
+# RESULT: PASS (46/46 checks)
 python scripts/env_only_check.py
 # RESULT: PASS env_only=1 hardcoded=0
 python scripts/selfcheck.py
@@ -196,10 +196,10 @@ alembic upgrade head
 # 4) 起服务（登录端点由登录工单提供，本服务只暴露刷新/登出）
 uvicorn app.main:app --port 8000
 
-# 5) 离线自检（不连库，纯标准库，47 项；含「导入 token_logic 后 sys.modules 无 fastapi」）
+# 5) 离线自检（不连库，纯标准库，46 项；含「导入 token_logic 后 sys.modules 无 fastapi」）
 python scripts/verify_offline.py
 
-# 5b) 离线复现 AC2（纯标准库，8 线程；末行 RESULT: PASS concurrent=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401）
+# 5b) 离线复现 AC2（纯标准库，8 线程 × 8 个不同指纹；末行 RESULT: PASS concurrent=8 distinct_fp=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401）
 python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法

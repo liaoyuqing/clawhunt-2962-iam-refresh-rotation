@@ -23,27 +23,24 @@ def test_grace_does_not_require_custom_header(client, db):
     assert cookie_value(duplicate) == cookie_value(first)
 
 
-def test_grace_rejects_different_client_fingerprint(client, db):
-    """同一令牌但 UA 变化（指纹不同）：即使仍在 10 秒内也 401 并吊销全家。"""
+def test_grace_ignores_client_fingerprint(client, db):
+    """同一令牌、UA 变化（指纹不同）但仍在 10 秒内：仍返回同一组令牌，AC2 只看时间窗。"""
     issued = login(client)
-    first = refresh(client, issued.refresh_token)
+    first = refresh(client, issued.refresh_token, headers={"user-agent": "browser/1.0"})
     assert first.status_code == 200, first.text
 
-    replay = refresh(client, issued.refresh_token, headers={"user-agent": "attacker/1.0"})
-    assert replay.status_code == 401, replay.text
-    body = replay.json()
-    assert body["error"] == "refresh_reuse_detected"
-    assert body["family_revoked"] is True
+    duplicate = refresh(client, issued.refresh_token, headers={"user-agent": "browser/2.0"})
+    assert duplicate.status_code == 200, duplicate.text
+    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
+    assert cookie_value(duplicate) == cookie_value(first)
 
-    db.expire_all()
+    db.rollback()
     old = db.scalar(
         select(RefreshToken).where(RefreshToken.token_hash == hash_token(issued.refresh_token))
     )
     family = list(db.scalars(select(RefreshToken).where(RefreshToken.family_id == old.family_id)))
-    assert family and all(row.revoked_at is not None for row in family)
-    session_row = db.get(AuthSession, issued.session_id)
-    assert session_row.revoked_at is not None
-    assert session_row.revoke_reason == "refresh_reuse_detected"
+    assert len(family) == 2, "不同来源的 10 秒内重试也只能新增一枚刷新令牌"
+    assert all(row.revoked_at is None for row in family), "来源不同不得触发重放吊销"
 
 
 def test_grace_same_fingerprint_returns_same_tokens(client, db):
