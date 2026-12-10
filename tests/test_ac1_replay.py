@@ -94,10 +94,10 @@ def test_ac1_duplicate_within_grace_window_returns_same_tokens(client, db):
     assert len(rows) == 2, "宽限期内重复请求只能产生一枚新令牌"
     assert rows[0].used_at is not None
     assert rows[0].rotated_at is not None, "抢占成功必须记下 rotated_at"
-    assert rows[0].rotated_to == rows[1].id, "rotated_to 必须指向继任令牌"
+    assert rows[1].parent_id == rows[0].id, "继任行必须用 parent_id 指向旧令牌"
     assert db.scalar(
-        select(RefreshToken.used_at).where(RefreshToken.id == rows[0].rotated_to)
-    ) is None, "继任令牌尚未使用，才允许并发宽限（该状态由 rotated_to 实时派生）"
+        select(RefreshToken.used_at).where(RefreshToken.parent_id == rows[0].id)
+    ) is None, "继任令牌尚未使用，才允许并发宽限（该状态由 parent_id 实时派生）"
     assert rows[0].revoked_at is None and rows[1].revoked_at is None
 
     db.rollback()
@@ -105,8 +105,8 @@ def test_ac1_duplicate_within_grace_window_returns_same_tokens(client, db):
     assert session_row.revoked_at is None
 
 
-def test_rotated_to_points_to_successor(client, db):
-    """轮换成功后旧行的 rotated_to 必须指向新行 id，宽限靠它定位继任。"""
+def test_successor_derived_by_parent_id(client, db):
+    """轮换成功后新行 parent_id 必须指向旧行 id，宽限靠它定位继任。"""
     issued = login(client)
     first = refresh(client, issued.refresh_token)
     assert first.status_code == 200, first.text
@@ -123,8 +123,8 @@ def test_rotated_to_points_to_successor(client, db):
     )
     assert old is not None and new is not None
     assert old.used_at is not None and old.rotated_at is not None
-    assert old.rotated_to == new.id, "rotated_to 必须指向继任令牌"
-    assert new.parent_id == old.id
+    assert new.parent_id == old.id, "继任行必须用 parent_id 指向旧令牌"
+    assert not hasattr(old, "rotated_to"), "表里不应再保留 rotated_to 列"
 
 
 def test_ac1_replay_after_successor_used_is_rejected_within_grace_window(client, db):
@@ -148,8 +148,8 @@ def test_ac1_replay_after_successor_used_is_rejected_within_grace_window(client,
     assert old is not None
     assert old.rotated_at is not None
     assert db.scalar(
-        select(RefreshToken.used_at).where(RefreshToken.id == old.rotated_to)
-    ) is not None, "继任令牌被使用后，经 rotated_to 派生即可判定重放"
+        select(RefreshToken.used_at).where(RefreshToken.parent_id == old.id)
+    ) is not None, "继任令牌被使用后，经 parent_id 派生即可判定重放"
 
     replay = refresh(client, issued.refresh_token)  # 与第二次刷新几乎同时，远小于 10 秒
     assert replay.status_code == 401, replay.text

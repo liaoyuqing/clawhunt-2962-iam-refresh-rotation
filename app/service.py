@@ -32,8 +32,10 @@ from .token_logic import (
     grace_decision,
     hash_token,
     iso,
+    mask_ip,
     new_refresh_token,
     refresh_cookie_spec,
+    request_fingerprint,
     sign_access_token,
     token_ref,
     utcnow,
@@ -140,6 +142,7 @@ def issue_session(
         org_id=org_id,
         user_id=user_id,
         device_label=device_label,
+        ip=mask_ip(ip),
         client_fp=client_fingerprint(ip, user_agent),
         user_agent=user_agent,
         amr=amr or [],
@@ -338,12 +341,10 @@ def _expire(
     )
 
 
-def _claim(
-    db: Session, row: RefreshToken, now: datetime, new_id: uuid.UUID, claim_fp: str
-) -> bool:
+def _claim(db: Session, row: RefreshToken, now: datetime, claim_fp: str) -> bool:
     """原子抢占轮换权：同一语句同时要求 used_at 为空且未过期。
 
-    写入 used_at / rotated_to / rotated_at / claim_fp，RETURNING 有行即首次轮换；
+    写入 used_at / rotated_at / claim_fp，RETURNING 有行即首次轮换；
     无返回行可能是已被用过（三态判定），也可能是刚好过期（expires_at 条件不满足）。
     """
     claim = db.execute(
@@ -354,8 +355,7 @@ def _claim(
             RefreshToken.expires_at > now,
         )
         .values(
-            used_at=now, rotated_to=new_id, rotated_at=now,
-            claim_fp=claim_fp, updated_at=now,
+            used_at=now, rotated_at=now, claim_fp=claim_fp, updated_at=now,
         )
         .returning(RefreshToken.id)
     )
@@ -363,22 +363,24 @@ def _claim(
 
 
 def _successor_used_at(db: Session, row: RefreshToken) -> datetime | None:
-    """按 rotated_to 实时派生「继任令牌是否已被使用」：表里不存这一列。
+    """按 parent_id 实时派生「继任令牌是否已被使用」：表里不存继任列。
 
-    查的是列而不是 ORM 实体，避免本会话 identity map 里的旧值影响判定。
+    继任行由轮换事务写入 parent_id=当前行 id；查的是列而不是 ORM 实体，
+    避免本会话 identity map 里的旧值影响判定。
     """
-    if row.rotated_to is None:
-        return None
     return db.scalar(
-        select(RefreshToken.used_at).where(RefreshToken.id == row.rotated_to)
+        select(RefreshToken.used_at)
+        .where(RefreshToken.parent_id == row.id)
+        .order_by(RefreshToken.issued_at.desc())
+        .limit(1)
     )
 
 
 def _rotation_lost(
     db: Session, store, *, row: RefreshToken, digest: str, key: str,
-    ip: str | None, user_agent: str | None, now: datetime,
+    request_fp: str, ip: str | None, user_agent: str | None, now: datetime,
 ) -> RefreshResult:
-    """抢锁失败：仅当继任者也未使用且仍在窗口内，才复用赢家那组令牌。"""
+    """抢锁失败：仅当继任者未使用、窗口内且请求号相同，才复用赢家那组令牌。"""
     db.rollback()
     fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
     if fresh is not None and fresh.claim_fp is None:
@@ -390,9 +392,7 @@ def _rotation_lost(
     # 输家可能等过赢家提交；用请求进入后最新的时刻算窗口，避免 now < rotated_at 造成负 delta。
     now = max(now, utcnow())
     successor_used_at = _successor_used_at(db, source)
-    same_client = bool(
-        source.claim_fp and source.claim_fp == client_fingerprint(ip, user_agent)
-    )
+    same_request = bool(source.claim_fp and source.claim_fp == request_fp)
     tristate = (
         grace_decision(
             used_at=source.used_at,
@@ -400,7 +400,7 @@ def _rotation_lost(
             successor_used_at=successor_used_at,
             now=now,
             grace_seconds=get_settings().refresh_grace_seconds,
-            same_client=same_client,
+            same_request=same_request,
         )
         if source.used_at is not None
         else GraceDecision.REPLAY
@@ -415,7 +415,7 @@ def _rotation_lost(
     reason = (
         "replay_after_successor_used"
         if successor_used_at
-        else ("grace_client_mismatch" if not same_client else "lost_rotation_race")
+        else ("request_id_mismatch" if not same_request else "lost_rotation_race")
     )
     return _reuse(
         db, token_hash=digest, org_id=source.org_id, session_id=source.session_id,
@@ -429,17 +429,18 @@ def rotate_refresh(
     db: Session,
     raw_token: str,
     *,
+    request_id: str,
     ip: str | None = None,
     user_agent: str | None = None,
     now: datetime | None = None,
 ) -> RefreshResult:
-    """刷新入口：宽限命中直接复用结果；否则轮换；已用过的令牌按重放吊销全家。"""
+    """刷新入口：同请求号且窗口内复用结果；否则轮换；已用过的令牌按重放吊销全家。"""
     settings = get_settings()
     store = get_grace_store()
     now = now or utcnow()
-    request_fp = client_fingerprint(ip, user_agent)
+    request_fp = request_fingerprint(request_id)
     digest = hash_token(raw_token)
-    key = grace_key(settings.redis_key_prefix, digest)
+    key = grace_key(settings.redis_key_prefix, digest, request_fp)
 
     row = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
     if row is None:
@@ -465,7 +466,7 @@ def rotate_refresh(
     session_row = db.get(AuthSession, row.session_id)
     used = row.used_at is not None
     successor_used_at = _successor_used_at(db, row) if used else None
-    same_client = bool(used and row.claim_fp and row.claim_fp == request_fp)
+    same_request = bool(used and row.claim_fp and row.claim_fp == request_fp)
     grace_window_open = used and (
         grace_decision(
             used_at=row.used_at,
@@ -473,7 +474,7 @@ def rotate_refresh(
             successor_used_at=successor_used_at,
             now=now,
             grace_seconds=settings.refresh_grace_seconds,
-            same_client=same_client,
+            same_request=same_request,
         )
         is GraceDecision.CONCURRENT
     )
@@ -598,13 +599,14 @@ def rotate_refresh(
     lock = store.acquire_lock(lock_key(settings.redis_key_prefix, digest), LOCK_TTL_MS)
     new_id = uuid.uuid4()
     try:
-        if not _claim(db, row, now, new_id, request_fp):
+        if not _claim(db, row, now, request_fp):
             return _rotation_lost(
                 db,
                 store,
                 row=row,
                 digest=digest,
                 key=key,
+                request_fp=request_fp,
                 ip=ip,
                 user_agent=user_agent,
                 now=now,

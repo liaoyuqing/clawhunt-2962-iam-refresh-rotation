@@ -16,6 +16,8 @@ from app.token_logic import iso
 
 COOKIE_NAME = "rt"
 ACCESS_COOKIE_NAME = "iam_access"
+REQUEST_ID_HEADER = "X-Request-Id"
+DEFAULT_REQUEST_ID = "req-00000001"
 
 
 @dataclass
@@ -50,6 +52,7 @@ def login(
     *,
     device_label: str = "pytest-workbench",
     amr: list[str] | None = None,
+    ip: str = "198.51.100.10",
 ) -> LoginResult:
     """正向夹具：服务端签发会话 + 刷新令牌，返回测试所需的最小信息。"""
     org_id, user_id = uuid.uuid4(), uuid.uuid4()
@@ -60,7 +63,7 @@ def login(
             org_id=org_id,
             user_id=user_id,
             device_label=device_label,
-            ip="198.51.100.10",
+            ip=ip,
             user_agent="pytest/1.0",
             amr=amr or ["pwd"],
         )
@@ -76,7 +79,16 @@ def login(
     )
 
 
-def refresh(client: TestClient, token: str | None):
+def refresh(
+    client: TestClient,
+    token: str | None,
+    *,
+    request_id: str = DEFAULT_REQUEST_ID,
+    headers: dict[str, str] | None = None,
+):
     """按工作台 Web 端的方式只用 Cookie 调刷新接口。"""
     cookies = {COOKIE_NAME: token} if token else {}
-    return client.post("/api/iam/auth/refresh", cookies=cookies)
+    merged = {REQUEST_ID_HEADER: request_id}
+    if headers:
+        merged.update(headers)
+    return client.post("/api/iam/auth/refresh", cookies=cookies, headers=merged)

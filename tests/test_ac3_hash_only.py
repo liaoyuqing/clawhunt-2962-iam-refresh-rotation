@@ -134,7 +134,8 @@ def test_ac3_full_schema_scan_after_replay_and_grace(client, db):
     session_row = db.get(AuthSession, issued.session_id)
     assert session_row.client_fp is not None
     assert len(session_row.client_fp) == 32
-    assert not hasattr(session_row, "ip")
+    assert session_row.ip == "198.51.100.0/24", "会话 ip 列只能是掩码网络前缀"
+    assert raw_ip not in session_row.ip
 
     details = db.execute(text("select detail from auth_events")).scalars().all()
     assert details

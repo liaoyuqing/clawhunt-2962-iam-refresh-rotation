@@ -27,6 +27,7 @@ from .token_logic import (
 router = APIRouter(prefix="/api/iam/auth", tags=["iam-auth"])
 
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+REQUEST_ID_HEADER = "X-Request-Id"
 TOKEN_BODY_KEYS = frozenset(
     {"refresh_token", "refreshtoken", "token", "access_token", "accesstoken"}
 )
@@ -106,6 +107,14 @@ async def refresh(
         response.status_code = 400
         response.headers.update(NO_STORE)
         return {"error": "TOKEN_IN_BODY_REJECTED", "message": f"token field {field} is not accepted"}
+    request_id = (request.headers.get(REQUEST_ID_HEADER) or "").strip()
+    if not 8 <= len(request_id) <= 64:
+        response.status_code = 400
+        response.headers.update(NO_STORE)
+        return {
+            "error": "INVALID_REQUEST_ID",
+            "message": "X-Request-Id header is required and must be 8-64 characters",
+        }
     raw = request.cookies.get(settings.cookie_name)
     if not raw:
         response.status_code = 401
@@ -113,7 +122,11 @@ async def refresh(
         return {"error": "refresh_token_missing", "message": "no refresh token presented"}
 
     result = rotate_refresh(
-        db, raw, ip=_client_ip(request), user_agent=request.headers.get("user-agent")
+        db,
+        raw,
+        request_id=request_id,
+        ip=_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
     )
     return _refresh_response(response, result, settings)
 

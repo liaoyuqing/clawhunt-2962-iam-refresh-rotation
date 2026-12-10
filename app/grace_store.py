@@ -27,8 +27,10 @@ class GraceBackendError(RuntimeError):
     """宽限后端无法按配置初始化（缺 Redis 地址或连不上）。"""
 
 
-def grace_key(prefix: str, token_hash: str) -> str:
-    return f"{prefix}grace:{token_hash}"
+def grace_key(prefix: str, token_hash: str, request_fp: str = "") -> str:
+    """宽限缓存键带请求号摘要：不同 X-Request-Id 永远读不到别人的结果。"""
+    suffix = f":{request_fp}" if request_fp else ""
+    return f"{prefix}grace:{token_hash}{suffix}"
 
 
 def lock_key(prefix: str, token_hash: str) -> str:

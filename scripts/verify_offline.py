@@ -34,8 +34,10 @@ from app.token_logic import (  # noqa: E402
     decide_refresh,
     grace_decision,
     hash_token,
+    mask_ip,
     new_refresh_token,
     refresh_cookie_spec,
+    request_fingerprint,
     sign_access_token,
     token_entropy_bytes,
     token_ref,
@@ -75,6 +77,18 @@ def main() -> int:
     check("hash length is 64 hex chars", len(hash_token(token)) == 64 and all(c in "0123456789abcdef" for c in hash_token(token)))
     check("hash is deterministic", hash_token(token) == hash_token(token))
     check("different tokens hash differently", hash_token(token) != hash_token(new_refresh_token()))
+
+    # 2b) IP 掩码与请求号摘要：原文都不落库
+    request_id = "req-offline-0001"
+    request_fp = request_fingerprint(request_id)
+    check(
+        "request id digest is 32 hex chars and hides raw value",
+        len(request_fp) == 32
+        and all(c in "0123456789abcdef" for c in request_fp)
+        and request_id not in request_fp,
+    )
+    check("IPv4 is masked to /24", mask_ip("203.0.113.77") == "203.0.113.0/24")
+    check("IPv6 is masked to /48", mask_ip("2001:db8:abcd:1234::1") == "2001:db8:abcd::/48")
 
     # 3) 重放判定表（9 种状态各一条）
     check("unknown token -> unknown", decide_refresh(RefreshState(found=False)) == OUTCOME_UNKNOWN)
@@ -179,6 +193,13 @@ def main() -> int:
         grace_decision(used_at=now - timedelta(seconds=3), rotated_at=now - timedelta(seconds=3),
                        successor_used_at=None, now=now, grace_seconds=10)
         is GraceDecision.CONCURRENT,
+    )
+    check(
+        "used token, 3s ago, different request id -> replay",
+        grace_decision(used_at=now - timedelta(seconds=3), rotated_at=now - timedelta(seconds=3),
+                       successor_used_at=None, now=now, grace_seconds=10,
+                       same_request=False)
+        is GraceDecision.REPLAY,
     )
     check(
         "used token, successor unused, exactly 10s -> concurrent",

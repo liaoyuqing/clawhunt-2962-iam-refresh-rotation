@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 import time
@@ -70,6 +71,33 @@ def client_fingerprint(ip: str | None, user_agent: str | None) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
+def request_fingerprint(request_id: str) -> str:
+    """把 X-Request-Id 收敛成 32 位十六进制摘要后再入库/进缓存键。
+
+    宽限只认同一请求号；库里只存摘要，原始请求号不落库，也不进审计事件。
+    """
+    return hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:32]
+
+
+def mask_ip(value: str | None) -> str | None:
+    """落库前掩码：IPv4 保留 /24，IPv6 保留 /48；原文不写进 auth_sessions.ip。
+
+    题面要求会话行有 ip 列，这里用网络前缀形式满足 schema，同时避免保存可定位到
+    个人的完整地址。非法或空值一律返回 None，绝不把原文透传进数据库。
+    """
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    prefix = 24 if isinstance(address, ipaddress.IPv4Address) else 48
+    return str(ipaddress.ip_network(f"{address}/{prefix}", strict=False))
+
+
 def token_ref(token_hash: str) -> str:
     """审计事件里引用令牌的唯一方式：只暴露摘要前 8 位，永不出现原文。"""
     return "hash8:" + token_hash[:8]
@@ -89,16 +117,16 @@ def grace_decision(
     successor_used_at: datetime | None,
     now: datetime,
     grace_seconds: float,
-    same_client: bool = True,
+    same_request: bool = True,
 ) -> GraceDecision:
     """宽限判定，分支顺序即安全优先级，顺序不可交换：
 
     1) 继任令牌已被使用 -> REPLAY（旧令牌立即算重放，10 秒窗口不再豁免）；
-    2) 请求来源指纹与首次轮换不一致 -> REPLAY（偷到旧令牌也不能复用结果）；
+    2) X-Request-Id 与首次轮换不一致 -> REPLAY（偷到旧令牌也不能复用结果）；
     3) 已用过且距轮换不超过宽限秒数 -> CONCURRENT（返回当时那组令牌）；
     4) 其余（超出窗口 / 没有轮换时间戳）-> REPLAY。
 
-    successor_used_at 不是表里的列，由调用方按 rotated_to 实时派生；本函数只处理
+    successor_used_at 不是表里的列，由调用方按 parent_id 查继任行实时派生；本函数只处理
     「已用过」的令牌，从未使用过的令牌由 decide_refresh 直接放行轮换。
     """
     if successor_used_at is not None:
@@ -107,7 +135,7 @@ def grace_decision(
         raise ValueError("grace_decision applies only to used refresh tokens")
     if rotated_at is None:
         return GraceDecision.REPLAY
-    if not same_client:
+    if not same_request:
         return GraceDecision.REPLAY
     delta = (now - rotated_at).total_seconds()
     if 0 <= delta <= grace_seconds:

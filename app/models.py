@@ -58,6 +58,7 @@ class AuthSession(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     site_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     device_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
     client_fp: Mapped[str | None] = mapped_column(String(32), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(400), nullable=True)
     amr: Mapped[list[str]] = mapped_column(
@@ -105,15 +106,6 @@ class RefreshToken(Base):
     family_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     parent_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("refresh_tokens.id", ondelete="SET NULL"), nullable=True
-    )
-    rotated_to: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey(
-            "refresh_tokens.id",
-            ondelete="SET NULL",
-            deferrable=True,
-            initially="DEFERRED",
-        ),
-        nullable=True,
     )
     rotated_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     claim_fp: Mapped[str | None] = mapped_column(String(32), nullable=True)

@@ -22,7 +22,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.token_logic import GraceDecision, grace_decision, hash_token  # noqa: E402  (stdlib-only)
+from app.token_logic import (  # noqa: E402  (stdlib-only)
+    GraceDecision,
+    grace_decision,
+    hash_token,
+    request_fingerprint,
+)
 
 GRACE_SECONDS = 10.0
 REFRESH_TTL = timedelta(days=14)
@@ -45,7 +50,7 @@ create table refresh_tokens (
     expires_at text not null,
     used_at text,
     rotated_at text,
-    rotated_to text,
+    claim_fp text,
     revoked_at text
 );
 create table auth_events (
@@ -152,19 +157,21 @@ def _reject(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime, reason: s
 
 
 def successor_used_at(conn: sqlite3.Connection, row: sqlite3.Row) -> datetime | None:
-    """与 app.service 相同的派生方式：经 rotated_to 找继任令牌的 used_at。"""
-    if row["rotated_to"] is None:
-        return None
+    """与 app.service 相同的派生方式：经 parent_id 找继任令牌的 used_at。"""
     child = conn.execute(
-        "select used_at from refresh_tokens where id = ?", (row["rotated_to"],)
+        "select used_at from refresh_tokens where parent_id = ? order by issued_at desc limit 1",
+        (row["id"],),
     ).fetchone()
     return parse(child["used_at"]) if child is not None else None
 
 
-def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
+def rotate(
+    conn: sqlite3.Connection, store: MemoryGraceStore, raw: str, request_id: str
+) -> dict:
     """一次刷新：条件 UPDATE 抢占 -> 输家读三态 -> 重放吊销全家。"""
     digest = hash_token(raw)
-    key = "iam2962:grace:" + digest
+    request_fp = request_fingerprint(request_id)
+    key = "iam2962:grace:" + digest + ":" + request_fp
     now = utcnow()
     row = conn.execute(
         "select * from refresh_tokens where token_hash = ?", (digest,)
@@ -176,9 +183,9 @@ def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
     if row["used_at"] is None:  # 从未使用：抢占轮换权
         new_id, new_raw = str(uuid.uuid4()), new_refresh_token()
         claimed = conn.execute(
-            "update refresh_tokens set used_at = ?, rotated_at = ?, rotated_to = ?"
+            "update refresh_tokens set used_at = ?, rotated_at = ?, claim_fp = ?"
             " where id = ? and used_at is null",
-            (iso(now), iso(now), new_id, row["id"]),
+            (iso(now), iso(now), request_fp, row["id"]),
         ).rowcount
         if claimed == 1:
             conn.execute(
@@ -212,6 +219,7 @@ def rotate(conn: sqlite3.Connection, store: MemoryGraceStore, raw: str) -> dict:
         successor_used_at=successor_used_at(conn, row),
         now=utcnow(),
         grace_seconds=GRACE_SECONDS,
+        same_request=row["claim_fp"] == request_fp,
     )
     if decision is GraceDecision.CONCURRENT:
         cached = store.wait(key, CACHE_WAIT_SECONDS)
@@ -232,7 +240,7 @@ def _check_concurrent(path: str, seed: dict) -> tuple[list[dict], MemoryGraceSto
         conn = connect(path)
         try:
             barrier.wait(timeout=15)
-            results[index] = rotate(conn, store, seed["raw"])
+            results[index] = rotate(conn, store, seed["raw"], "ac2-request-0001")
         finally:
             conn.close()
 
@@ -278,7 +286,7 @@ def main() -> int:
         assert hash_token(new_raw) == successor["token_hash"], "返回的令牌必须就是入库那枚"
 
         # 4a) 继任令牌尚未使用：窗口内回放旧令牌仍按并发重复处理（200，同一组令牌）
-        before_use = rotate(conn, store, seed["raw"])
+        before_use = rotate(conn, store, seed["raw"], "ac2-request-0001")
         before_line = f'replay before successor use: {before_use["status"]}'
         check(before_line, before_use["status"] == 200)
         check(
@@ -288,19 +296,18 @@ def main() -> int:
         )
 
         # 4b) 用掉继任令牌：父令牌的宽限资格在这一刻作废
-        rotated_again = rotate(conn, store, new_raw)
+        rotated_again = rotate(conn, store, new_raw, "ac2-request-0002")
         successor_status = rotated_again["status"]
         check(f"successor first use: {successor_status} (expected 200)",
               rotated_again["status"] == 200)
         earlier = conn.execute(
             "select * from refresh_tokens where id = ?", (old["id"],)
         ).fetchone()
-        check("successor used_at visible through rotated_to",
-              earlier["rotated_to"] is not None
-              and successor_used_at(conn, earlier) is not None)
+        check("successor used_at visible through parent_id",
+              successor_used_at(conn, earlier) is not None)
 
         # 4c) 继任令牌已被使用：即使仍在 10 秒内，旧令牌也必须按重放 401
-        replay = rotate(conn, store, seed["raw"])
+        replay = rotate(conn, store, seed["raw"], "ac2-request-0001")
         replay_line = f'replay after successor use: {replay["status"]} {replay.get("error")}'
         check(replay_line,
               replay["status"] == 401 and replay["error"] == "refresh_reuse_detected")

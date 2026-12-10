@@ -101,9 +101,24 @@ def test_lifecycle_unknown_and_missing_tokens_rejected(client):
     assert unknown.status_code == 401
     assert unknown.json()["error"] == "refresh_token_unknown"
 
-    missing = client.post("/api/iam/auth/refresh")
+    missing = client.post(
+        "/api/iam/auth/refresh", headers={"X-Request-Id": "req-missing-01"}
+    )
     assert missing.status_code == 401
     assert missing.json()["error"] == "refresh_token_missing"
+
+
+def test_lifecycle_request_id_header_is_required(client):
+    """X-Request-Id 必填且长度 8–64；缺失或越界一律 400，不进入令牌校验。"""
+    issued = login(client)
+    for request_id in ("", "short", "x" * 65):
+        response = client.post(
+            "/api/iam/auth/refresh",
+            cookies={"rt": issued.refresh_token},
+            headers={"X-Request-Id": request_id},
+        )
+        assert response.status_code == 400, (request_id, response.text)
+        assert response.json()["error"] == "INVALID_REQUEST_ID"
 
 
 def test_lifecycle_logout_revokes_session_and_family(client, db):

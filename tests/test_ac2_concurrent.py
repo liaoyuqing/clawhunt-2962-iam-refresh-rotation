@@ -37,6 +37,7 @@ def test_ac2_two_concurrent_refresh_requests_get_identical_tokens(client, db):
             results[name] = thread_client.post(
                 "/api/iam/auth/refresh",
                 cookies={"rt": issued.refresh_token},
+                headers={"X-Request-Id": "req-thread-0001"},
             )
 
     threads = [threading.Thread(target=worker, args=(f"t{i}",)) for i in range(2)]
@@ -70,15 +71,21 @@ def test_ac2_concurrent_double_submit_does_not_revoke_session(client, db):
     """并发宽限完成后，会话仍然可用（下一个正常刷新请求能成功）。"""
     issued = login(client)
     first = client.post(
-        "/api/iam/auth/refresh", cookies={"rt": issued.refresh_token}
+        "/api/iam/auth/refresh",
+        cookies={"rt": issued.refresh_token},
+        headers={"X-Request-Id": "req-double-0001"},
     )
     second = client.post(
-        "/api/iam/auth/refresh", cookies={"rt": issued.refresh_token}
+        "/api/iam/auth/refresh",
+        cookies={"rt": issued.refresh_token},
+        headers={"X-Request-Id": "req-double-0001"},
     )
     assert first.status_code == second.status_code == 200
     carried = cookie_value(first)
     third = client.post(
-        "/api/iam/auth/refresh", cookies={"rt": carried}
+        "/api/iam/auth/refresh",
+        cookies={"rt": carried},
+        headers={"X-Request-Id": "req-double-0002"},
     )
     assert third.status_code == 200, third.text
 
@@ -167,6 +174,7 @@ def test_ac2_memory_backend_single_instance_returns_identical_tokens(
                     thread_client.post(
                         "/api/iam/auth/refresh",
                         cookies={"rt": issued.refresh_token},
+                        headers={"X-Request-Id": "req-memory-0001"},
                     )
                 )
 
@@ -185,7 +193,7 @@ def test_ac2_memory_backend_single_instance_returns_identical_tokens(
         reset_grace_store()
 
 def test_grace_concurrent_only_before_successor_used(client, db):
-    """继任令牌尚未使用：窗口内重复提交返回同一组令牌，且经 rotated_to 派生仍是未使用。"""
+    """继任令牌尚未使用：同请求号重复提交返回同一组令牌，且经 parent_id 派生仍是未使用。"""
     issued = login(client)
     raw = issued.refresh_token
     first = refresh(client, raw)
@@ -203,7 +211,7 @@ def test_grace_concurrent_only_before_successor_used(client, db):
     )
     assert old.used_at is not None
     assert db.scalar(
-        select(RefreshToken.used_at).where(RefreshToken.id == old.rotated_to)
+        select(RefreshToken.used_at).where(RefreshToken.parent_id == old.id)
     ) is None, "继任令牌未使用，才允许并发宽限"
 
 
@@ -229,7 +237,7 @@ def test_grace_after_successor_used_is_replay_401(client, db):
         select(RefreshToken).where(RefreshToken.token_hash == hash_token(raw))
     )
     assert db.scalar(
-        select(RefreshToken.used_at).where(RefreshToken.id == old.rotated_to)
+        select(RefreshToken.used_at).where(RefreshToken.parent_id == old.id)
     ) is not None, "继任令牌已使用 -> 旧令牌按重放处理"
     assert old.revoked_at is not None
 
