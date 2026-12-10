@@ -38,6 +38,15 @@ def _client_ip(request: Request) -> str | None:
     return request.client.host[:64] if request.client else None
 
 
+_UA_MAX = 400
+
+
+def _user_agent(request: Request) -> str | None:
+    """User-Agent 按题面原样入库，只按列宽 400 截断，避免超长头在数据库层报错。"""
+    value = request.headers.get("user-agent")
+    return value[:_UA_MAX] if value else None
+
+
 def _token_field(value) -> str | None:
     """递归找 JSON body 里的令牌字段名；找到即拒绝，绝不从 body 取令牌。"""
     if isinstance(value, dict):
@@ -110,7 +119,7 @@ async def refresh(
         db,
         raw,
         ip=_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
+        user_agent=_user_agent(request),
     )
     return _refresh_response(response, result, settings)
 
@@ -132,7 +141,7 @@ def logout(
                 row.session_id,
                 reason="logout",
                 ip=_client_ip(request),
-                user_agent=request.headers.get("user-agent"),
+                user_agent=_user_agent(request),
             )
     _apply_cookie(response, clear_refresh_cookie_spec())
     response.headers.update(NO_STORE)
@@ -146,5 +155,5 @@ def whoami(request: Request):
     return {
         "cookie_present": bool(request.cookies.get(settings.cookie_name)),
         "ip": _client_ip(request),
-        "user_agent": request.headers.get("user-agent"),
+        "user_agent": _user_agent(request),
     }

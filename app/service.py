@@ -39,7 +39,9 @@ from .token_logic import (
 )
 
 LOCK_TTL_MS = 5000
-GRACE_WAIT_SECONDS = 3.0
+# 输家等待赢家把结果落缓存的上限。与 10 秒宽限窗口同宽：请求只要在窗口内到达，
+# 就一定能等到缓存或确认赢家未提交，不会因为等待太短而误判为缓存缺失。
+GRACE_WAIT_SECONDS = 10.0
 
 
 @dataclass
