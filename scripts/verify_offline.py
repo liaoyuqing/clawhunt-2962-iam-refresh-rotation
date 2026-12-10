@@ -213,6 +213,19 @@ def main() -> int:
                        successor_used_at=now - timedelta(days=2),
                        now=now, grace_seconds=10) is GraceDecision.REPLAY,
     )
+    # 顺序重放 vs 并发宽限的分界：继任一旦被使用，窗口内也必须是 REPLAY（AC1 优先于 AC2）
+    check(
+        "successor used 0.1s ago inside window -> replay, not concurrent",
+        grace_decision(used_at=now - timedelta(seconds=0.2),
+                       successor_used_at=now - timedelta(seconds=0.1),
+                       now=now, grace_seconds=10) is GraceDecision.REPLAY,
+    )
+    check(
+        "used_at in the future is never concurrent",
+        grace_decision(used_at=now + timedelta(seconds=5),
+                       successor_used_at=None, now=now, grace_seconds=10)
+        is GraceDecision.REPLAY,
+    )
 
     failures = [name for name, ok in CHECKS if not ok]
     for index, (name, ok) in enumerate(CHECKS, start=1):
