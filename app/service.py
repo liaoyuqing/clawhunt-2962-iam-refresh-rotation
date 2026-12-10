@@ -250,7 +250,7 @@ def _grace_response(
 
 
 def _wait_for_grace(store, key: str, timeout_seconds: float) -> dict | None:
-    """并发重复请求等第一枚请求把结果写进宽限缓存（轮询，最多约 3 秒）。"""
+    """并发重复请求等第一枚请求把结果写进宽限缓存；等待上限与宽限窗口同宽。"""
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         payload = store.get(key)
