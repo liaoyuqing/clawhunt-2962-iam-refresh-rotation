@@ -25,13 +25,11 @@ from .token_logic import (
     GraceDecision,
     RefreshState,
     absolute_session_expiry,
-    client_fingerprint,
     clear_refresh_cookie_spec,
     decide_refresh,
     grace_decision,
     hash_token,
     iso,
-    mask_ip,
     new_refresh_token,
     refresh_cookie_spec,
     sign_access_token,
@@ -142,8 +140,7 @@ def issue_session(
         org_id=org_id,
         user_id=user_id,
         device_label=device_label,
-        ip=mask_ip(ip),
-        client_fp=client_fingerprint(ip, user_agent),
+        ip=ip,
         user_agent=user_agent,
         amr=amr or [],
         created_at=now,
@@ -369,11 +366,11 @@ def _expire_session(
     )
 
 
-def _claim(db: Session, row: RefreshToken, now: datetime, claim_fp: str) -> bool:
+def _claim(db: Session, row: RefreshToken, now: datetime) -> bool:
     """原子抢占轮换权：同一语句同时要求 used_at 为空且未过期。
 
-    写入 used_at / rotated_at / claim_fp（首次使用时的客户端指纹，仅作审计，不参与任何判定），
-    RETURNING 有行即首次轮换；无返回行可能是已被用过（三态判定），也可能是刚好过期。
+    写入 used_at / rotated_at，RETURNING 有行即首次轮换；无返回行可能是已被用过
+    （交给三态判定），也可能是刚好过期。
     """
     claim = db.execute(
         update(RefreshToken)
@@ -383,7 +380,7 @@ def _claim(db: Session, row: RefreshToken, now: datetime, claim_fp: str) -> bool
             RefreshToken.expires_at > now,
         )
         .values(
-            used_at=now, rotated_at=now, claim_fp=claim_fp, updated_at=now,
+            used_at=now, rotated_at=now, updated_at=now,
         )
         .returning(RefreshToken.id)
     )
@@ -411,7 +408,7 @@ def _rotation_lost(
     """抢锁失败：仅当继任者未使用且在窗口内，才复用赢家那组令牌。"""
     db.rollback()
     fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
-    if fresh is not None and fresh.claim_fp is None:
+    if fresh is None or fresh.used_at is None:
         # 赢家可能刚执行完条件更新、尚未提交：先等它的宽限结果落缓存，再重读一次。
         _wait_for_grace(store, key, GRACE_WAIT_SECONDS)
         fresh = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
@@ -462,7 +459,6 @@ def rotate_refresh(
     settings = get_settings()
     store = get_grace_store()
     now = now or utcnow()
-    client_fp = client_fingerprint(ip, user_agent)
     digest = hash_token(raw_token)
     key = grace_key(settings.redis_key_prefix, digest)
 
@@ -602,7 +598,7 @@ def rotate_refresh(
     lock = store.acquire_lock(lock_key(settings.redis_key_prefix, digest), LOCK_TTL_MS)
     new_id = uuid.uuid4()
     try:
-        if not _claim(db, row, now, client_fp):
+        if not _claim(db, row, now):
             return _rotation_lost(
                 db,
                 store,
@@ -654,12 +650,7 @@ def rotate_refresh(
         db.commit()
 
         access, ttl = _access_token(session_row, now)
-        body = {
-            "rotated": True,
-            "expires_at": iso(new_expires_at),
-            "session_expires_at": iso(session_row.expires_at),
-            "family_id": str(row.family_id),
-        }
+        body = {"access_token": access, "token_type": "Bearer", "expires_in": ttl}
         store.set(
             key,
             {

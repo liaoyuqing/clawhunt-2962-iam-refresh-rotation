@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from app import token_logic  # noqa: E402
 from app.token_logic import (  # noqa: E402
     OUTCOME_TOKEN_EXPIRED,
     OUTCOME_GRACE,
@@ -30,12 +31,10 @@ from app.token_logic import (  # noqa: E402
     absolute_session_expiry,
     capped_expiry,
     clear_refresh_cookie_spec,
-    client_fingerprint,
     cookie_flags,
     decide_refresh,
     grace_decision,
     hash_token,
-    mask_ip,
     new_refresh_token,
     refresh_cookie_spec,
     sign_access_token,
@@ -78,21 +77,13 @@ def main() -> int:
     check("hash is deterministic", hash_token(token) == hash_token(token))
     check("different tokens hash differently", hash_token(token) != hash_token(new_refresh_token()))
 
-    # 2b) IP 掩码与客户端指纹：原文都不落库
-    client_fp = client_fingerprint("203.0.113.77", "offline/1.0")
+    # 2b) 访问令牌只保存在前端内存：纯逻辑层没有 access cookie 的构造器
+    check("no access cookie spec in token logic", not hasattr(token_logic, "access_cookie_spec"))
     check(
-        "client fingerprint is 32 hex chars and hides ip/ua",
-        len(client_fp) == 32
-        and all(c in "0123456789abcdef" for c in client_fp)
-        and "203.0.113.77" not in client_fp
-        and "offline/1.0" not in client_fp,
+        "refresh cookie is the only token cookie",
+        refresh_cookie_spec("v", 60).name == "rt"
+        and refresh_cookie_spec("v", 60).path == "/api/iam/auth",
     )
-    check(
-        "client fingerprint changes with user-agent",
-        client_fingerprint("203.0.113.77", "offline/2.0") != client_fp,
-    )
-    check("IPv4 is masked to /24", mask_ip("203.0.113.77") == "203.0.113.0/24")
-    check("IPv6 is masked to /48", mask_ip("2001:db8:abcd:1234::1") == "2001:db8:abcd::/48")
 
     # 3) 重放判定表（9 种状态各一条）
     check("unknown token -> unknown", decide_refresh(RefreshState(found=False)) == OUTCOME_UNKNOWN)

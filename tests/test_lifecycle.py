@@ -49,8 +49,8 @@ def test_refresh_slides_expiry_to_14_days(client, db):
     assert session.expires_at == session.created_at + timedelta(days=30)
 
     body = rotated.json()
-    assert body["rotated"] is True
-    assert body["expires_at"] and body["session_expires_at"] and body["family_id"]
+    assert set(body) == {"access_token", "token_type", "expires_in"}
+    assert body["token_type"] == "Bearer" and body["expires_in"] == 900
 
 
 def test_refresh_expiry_capped_by_session_30_days(client, db):

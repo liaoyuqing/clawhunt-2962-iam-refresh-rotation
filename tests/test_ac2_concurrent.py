@@ -13,7 +13,7 @@ from app.config import reset_settings_cache
 from app.grace_store import get_grace_store, reset_grace_store
 from app.models import RefreshToken
 from app.token_logic import hash_token
-from tests.support import ACCESS_COOKIE_NAME, cookie_value, login, refresh
+from tests.support import access_token, cookie_value, login, refresh
 
 
 @pytest.mark.skipif(
@@ -49,7 +49,7 @@ def test_ac2_two_concurrent_refresh_requests_get_identical_tokens(client, db):
 
     responses = list(results.values())
     assert [r.status_code for r in responses] == [200, 200], [r.text for r in responses]
-    access_tokens = {cookie_value(r, ACCESS_COOKIE_NAME) for r in responses}
+    access_tokens = {access_token(r) for r in responses}
     refresh_tokens = {cookie_value(r) for r in responses}
     assert len(access_tokens) == 1, f"并发请求拿到了不同的访问令牌: {len(access_tokens)} 种"
     assert len(refresh_tokens) == 1, f"并发请求拿到了不同的新刷新令牌: {len(refresh_tokens)} 种"
@@ -98,7 +98,7 @@ def test_ac2_grace_covers_only_unfinished_rotations(client, db):
 
     duplicate = refresh(client, raw)  # 继任者尚未使用：并发重复
     assert duplicate.status_code == 200, duplicate.text
-    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
+    assert access_token(duplicate) == access_token(first)
     assert cookie_value(duplicate) == successor
 
     used = refresh(client, successor)  # 继任者被使用：这一瞬间之后旧令牌不能再宽限
@@ -181,7 +181,7 @@ def test_ac2_memory_backend_single_instance_returns_identical_tokens(
             thread.join(timeout=60)
         assert len(results) == 2
         assert [r.status_code for r in results] == [200, 200], [r.text for r in results]
-        assert len({cookie_value(r, ACCESS_COOKIE_NAME) for r in results}) == 1
+        assert len({access_token(r) for r in results}) == 1
         assert len({cookie_value(r) for r in results}) == 1
     finally:
         monkeypatch.undo()
@@ -198,7 +198,7 @@ def test_grace_concurrent_only_before_successor_used(client, db):
 
     duplicate = refresh(client, raw)
     assert duplicate.status_code == 200, duplicate.text
-    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
+    assert access_token(duplicate) == access_token(first)
     assert cookie_value(duplicate) == successor
 
     db.expire_all()

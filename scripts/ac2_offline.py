@@ -5,7 +5,7 @@
 任何 Web 框架：app.token_logic 本身零第三方依赖，判定函数与线上实现是同一份。
 内存宽限库等价于线上 IAM_GRACE_BACKEND=memory 的单实例部署。
 
-末行固定输出：RESULT: PASS concurrent=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
+末行固定输出：RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
 """
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.token_logic import (  # noqa: E402  (stdlib-only)
     GraceDecision,
-    client_fingerprint,
     grace_decision,
     hash_token,
 )
@@ -33,7 +32,6 @@ GRACE_SECONDS = 10.0
 REFRESH_TTL = timedelta(days=14)
 CONCURRENCY = 8
 CACHE_WAIT_SECONDS = 5.0
-CLIENT_FP = client_fingerprint("198.51.100.10", "ac2-offline/1.0")
 
 SCHEMA = """
 create table auth_sessions (
@@ -51,7 +49,6 @@ create table refresh_tokens (
     expires_at text not null,
     used_at text,
     rotated_at text,
-    claim_fp text,
     revoked_at text
 );
 create table auth_events (
@@ -152,7 +149,7 @@ def _reject(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime, reason: s
         "status": 401,
         "error": "refresh_reuse_detected",
         "family_revoked": True,
-        "refresh_token": None,
+        "refresh_cookie": None,
         "access_token": None,
     }
 
@@ -167,9 +164,9 @@ def successor_used_at(conn: sqlite3.Connection, row: sqlite3.Row) -> datetime | 
 
 
 def rotate(
-    conn: sqlite3.Connection, store: MemoryGraceStore, raw: str, client_fp: str
+    conn: sqlite3.Connection, store: MemoryGraceStore, raw: str, ua: str
 ) -> dict:
-    """一次刷新：条件 UPDATE 抢占 -> 输家读三态 -> 重放吊销全家。"""
+    """一次刷新：条件 UPDATE 抢占 -> 输家读三态 -> 重放吊销全家。ua 只随结果回显。"""
     digest = hash_token(raw)
     key = "iam2962:grace:" + digest
     now = utcnow()
@@ -177,15 +174,16 @@ def rotate(
         "select * from refresh_tokens where token_hash = ?", (digest,)
     ).fetchone()
     if row is None:
-        return {"status": 401, "error": "invalid_refresh_token", "refresh_token": None,
-                "access_token": None}
+        return {"status": 401, "error": "invalid_refresh_token", "refresh_cookie": None,
+                "access_token": None, "ua": ua}
 
     if row["used_at"] is None:  # 从未使用：抢占轮换权
         new_id, new_raw = str(uuid.uuid4()), new_refresh_token()
+        access = "at_" + secrets.token_urlsafe(24)
         claimed = conn.execute(
-            "update refresh_tokens set used_at = ?, rotated_at = ?, claim_fp = ?"
+            "update refresh_tokens set used_at = ?, rotated_at = ?"
             " where id = ? and used_at is null",
-            (iso(now), iso(now), client_fp, row["id"]),
+            (iso(now), iso(now), row["id"]),
         ).rowcount
         if claimed == 1:
             conn.execute(
@@ -203,9 +201,11 @@ def rotate(
             )
             payload = {
                 "status": 200,
-                "access_token": "at_" + secrets.token_urlsafe(24),
-                "refresh_token": new_raw,
+                "access_token": access,
+                "refresh_cookie": new_raw,
                 "session_id": row["session_id"],
+                "ua": ua,
+                "body": {"access_token": access, "token_type": "Bearer", "expires_in": 900},
             }
             store.put(key, payload, GRACE_SECONDS)
             return payload
@@ -238,8 +238,10 @@ def _check_concurrent(path: str, seed: dict) -> tuple[list[dict], MemoryGraceSto
         conn = connect(path)
         try:
             barrier.wait(timeout=15)
-            # 每个线程用自己的指纹（写入 claim_fp 只作审计），判定不得因此分叉
-            results[index] = rotate(conn, store, seed["raw"], f"{index:02d}" * 16)
+            # 每个线程用自己的 UA：判定不看来源，8 个来源必须收敛到同一组令牌
+            out = dict(rotate(conn, store, seed["raw"], f"worker/{index}"))
+            out["ua"] = f"worker/{index}"  # 缓存命中也记下本次调用方，用于统计来源数
+            results[index] = out
         finally:
             conn.close()
 
@@ -266,8 +268,15 @@ def main() -> int:
         ok_count = sum(1 for r in responses if r["status"] == 200)
         check(f"concurrent requests returned 200: {ok_count}/{CONCURRENCY}",
               len(responses) == CONCURRENCY and all(r["status"] == 200 for r in responses))
-        pairs = {(r["access_token"], r["refresh_token"]) for r in responses}
+        distinct_ua = {r["ua"] for r in responses}
+        check(f"distinct user-agents across {CONCURRENCY} responses: {len(distinct_ua)}",
+              len(distinct_ua) == CONCURRENCY)
+        pairs = {(r["access_token"], r["refresh_cookie"]) for r in responses}
         check(f"distinct token pairs across {CONCURRENCY} responses: {len(pairs)}", len(pairs) == 1)
+        body_text = json.dumps(responses[0]["body"], ensure_ascii=False)
+        check("body carries access token but no refresh token",
+              responses[0]["body"]["access_token"] in body_text
+              and responses[0]["refresh_cookie"] not in body_text)
 
         conn = connect(path)
         old = conn.execute(
@@ -281,21 +290,21 @@ def main() -> int:
               conn.execute("select count(*) from refresh_tokens where revoked_at is not null").fetchone()[0] == 0)
 
         successor = children[0]
-        new_raw = next(r["refresh_token"] for r in responses if r["refresh_token"])
+        new_raw = next(r["refresh_cookie"] for r in responses if r["refresh_cookie"])
         assert hash_token(new_raw) == successor["token_hash"], "返回的令牌必须就是入库那枚"
 
         # 4a) 继任令牌尚未使用：窗口内回放旧令牌仍按并发重复处理（200，同一组令牌）
-        before_use = rotate(conn, store, seed["raw"], CLIENT_FP)
+        before_use = rotate(conn, store, seed["raw"], "worker/replay")
         before_line = f'replay before successor use: {before_use["status"]}'
         check(before_line, before_use["status"] == 200)
         check(
             "replay before use returns the same token pair",
-            (before_use["access_token"], before_use["refresh_token"])
-            == (responses[0]["access_token"], responses[0]["refresh_token"]),
+            (before_use["access_token"], before_use["refresh_cookie"])
+            == (responses[0]["access_token"], responses[0]["refresh_cookie"]),
         )
 
         # 4b) 用掉继任令牌：父令牌的宽限资格在这一刻作废
-        rotated_again = rotate(conn, store, new_raw, CLIENT_FP)
+        rotated_again = rotate(conn, store, new_raw, "worker/replay")
         successor_status = rotated_again["status"]
         check(f"successor first use: {successor_status} (expected 200)",
               rotated_again["status"] == 200)
@@ -306,7 +315,7 @@ def main() -> int:
               successor_used_at(conn, earlier) is not None)
 
         # 4c) 继任令牌已被使用：即使仍在 10 秒内，旧令牌也必须按重放 401
-        replay = rotate(conn, store, seed["raw"], CLIENT_FP)
+        replay = rotate(conn, store, seed["raw"], "worker/replay")
         replay_line = f'replay after successor use: {replay["status"]} {replay.get("error")}'
         check(replay_line,
               replay["status"] == 401 and replay["error"] == "refresh_reuse_detected")
@@ -330,7 +339,7 @@ def main() -> int:
         print(f"RESULT: FAIL failed={len(failures)}")
         return 1
     print(
-        f"RESULT: PASS concurrent={CONCURRENCY} distinct_fp={CONCURRENCY} distinct_pairs=1"
+        f"RESULT: PASS concurrent={CONCURRENCY} distinct_ua={CONCURRENCY} distinct_pairs=1"
         " replay_before_use=200 replay_after_use=401"
     )
     return 0

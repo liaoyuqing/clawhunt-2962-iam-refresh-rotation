@@ -2,7 +2,8 @@
 
 本服务不提供任何开发登录端点：登录校验属于登录工单，登录成功后由服务端调用
 `app.service.issue_session()` 建立会话；测试用同一函数直接建会话，不经过 HTTP 后门。
-刷新令牌只从 HttpOnly Cookie 读取；请求体里出现任何令牌字段一律 400。
+刷新令牌只从 HttpOnly Cookie 读取并只经 Set-Cookie 下发；访问令牌只放在响应体里，
+由前端存内存，绝不写 Cookie。请求体里出现任何令牌字段一律 400。
 """
 from __future__ import annotations
 
@@ -17,8 +18,6 @@ from .db import get_db
 from .models import RefreshToken
 from .service import revoke_session, rotate_refresh
 from .token_logic import (
-    access_cookie_spec,
-    clear_access_cookie_spec,
     clear_refresh_cookie_spec,
     hash_token,
     refresh_cookie_spec,
@@ -70,24 +69,17 @@ def _apply_cookie(response: Response, spec) -> None:
 
 
 def _refresh_response(response: Response, result, settings) -> dict:
-    """Write both tokens only as cookies; the body never carries a token."""
+    """Body 只回访问令牌（前端存内存）；刷新令牌只经 Set-Cookie，两处都不串味。"""
     response.status_code = result.status_code
     response.headers.update(NO_STORE)
-    if result.access_token:
-        spec = access_cookie_spec(result.access_token, result.expires_in)
-        response.set_cookie(
-            key=spec.name, value=spec.value, max_age=spec.max_age, path=spec.path,
-            secure=spec.secure, httponly=spec.httponly, samesite=spec.samesite,
-        )
-        response.headers["X-Access-Token-Expires-In"] = str(result.expires_in)
     if result.refresh_token:
         spec = refresh_cookie_spec(result.refresh_token, settings.refresh_token_ttl_seconds)
         response.set_cookie(
             key=spec.name, value=spec.value, max_age=spec.max_age, path=spec.path,
             secure=spec.secure, httponly=spec.httponly, samesite=spec.samesite,
         )
-    # 200 的 body 由 service 构造，只含 rotated/expires_at/session_expires_at/family_id；
-    # 这里绝不把任何令牌字段放进 JSON。
+    # 200 的 body 由 service 构造，只含 access_token/token_type/expires_in；
+    # 刷新令牌绝不进 body，访问令牌绝不进 Cookie。
     return result.body
 
 
@@ -143,7 +135,6 @@ def logout(
                 user_agent=request.headers.get("user-agent"),
             )
     _apply_cookie(response, clear_refresh_cookie_spec())
-    _apply_cookie(response, clear_access_cookie_spec())
     response.headers.update(NO_STORE)
     return {"revoked": revoked}
 

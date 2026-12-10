@@ -15,7 +15,6 @@ from app.service import issue_session
 from app.token_logic import iso
 
 COOKIE_NAME = "rt"
-ACCESS_COOKIE_NAME = "iam_access"
 
 
 @dataclass
@@ -41,8 +40,9 @@ def cookie_value(response, name: str = COOKIE_NAME) -> str:
     return header.split(";", 1)[0].split("=", 1)[1]
 
 
-def access_cookie_value(response) -> str:
-    return cookie_value(response, ACCESS_COOKIE_NAME)
+def access_token(response) -> str:
+    """访问令牌只保存在前端内存：从响应体取，用于断言宽限/并发返回同一枚。"""
+    return response.json()["access_token"]
 
 
 def login(

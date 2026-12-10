@@ -1,4 +1,4 @@
-"""AC2 宽限：全部条件由服务端派生，不依赖任何自定义请求头。"""
+"""AC2 宽限：只看服务端时间窗与继任状态，不依赖自定义请求头，也不看客户端指纹。"""
 from __future__ import annotations
 
 import time
@@ -9,29 +9,29 @@ from sqlalchemy import select
 from app.config import reset_settings_cache
 from app.models import AuthSession, RefreshToken
 from app.service import _claim
-from app.token_logic import client_fingerprint, hash_token
-from tests.support import ACCESS_COOKIE_NAME, cookie_value, login, refresh
+from app.token_logic import hash_token
+from tests.support import access_token, cookie_value, login, refresh
 
 
 def test_grace_does_not_require_custom_header(client, db):
-    """不带任何自定义头：同一令牌同客户端重试仍返回同一组令牌。"""
+    """不带任何自定义头：同一令牌重试仍返回同一组令牌。"""
     issued = login(client)
     first = refresh(client, issued.refresh_token)
     duplicate = refresh(client, issued.refresh_token)
     assert first.status_code == duplicate.status_code == 200, duplicate.text
-    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
+    assert access_token(duplicate) == access_token(first)
     assert cookie_value(duplicate) == cookie_value(first)
 
 
-def test_grace_ignores_client_fingerprint(client, db):
-    """同一令牌、UA 变化（指纹不同）但仍在 10 秒内：仍返回同一组令牌，AC2 只看时间窗。"""
+def test_grace_ignores_user_agent_change(client, db):
+    """同一令牌、UA 变化但仍在 10 秒内：仍返回同一组令牌（判定只看时间窗与继任状态）。"""
     issued = login(client)
     first = refresh(client, issued.refresh_token, headers={"user-agent": "browser/1.0"})
     assert first.status_code == 200, first.text
 
     duplicate = refresh(client, issued.refresh_token, headers={"user-agent": "browser/2.0"})
     assert duplicate.status_code == 200, duplicate.text
-    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
+    assert access_token(duplicate) == access_token(first)
     assert cookie_value(duplicate) == cookie_value(first)
 
     db.rollback()
@@ -43,14 +43,14 @@ def test_grace_ignores_client_fingerprint(client, db):
     assert all(row.revoked_at is None for row in family), "来源不同不得触发重放吊销"
 
 
-def test_grace_same_fingerprint_returns_same_tokens(client, db):
-    """两端都带同一个 UA：指纹一致，重试命中宽限并返回同一组新令牌。"""
+def test_grace_repeat_returns_same_tokens(client, db):
+    """同一 UA 下重复提交：命中宽限，body 与 Cookie 都必须是第一次那组。"""
     issued = login(client)
     headers = {"user-agent": "browser/9.9"}
     first = refresh(client, issued.refresh_token, headers=headers)
     duplicate = refresh(client, issued.refresh_token, headers=headers)
     assert first.status_code == duplicate.status_code == 200, duplicate.text
-    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
+    assert access_token(duplicate) == access_token(first)
     assert cookie_value(duplicate) == cookie_value(first)
 
     db.rollback()
@@ -75,27 +75,25 @@ def test_grace_window_uses_used_at_not_rotated_at(client, db):
 
     duplicate = refresh(client, issued.refresh_token, headers=headers)
     assert duplicate.status_code == 200, duplicate.text
-    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
+    assert access_token(duplicate) == access_token(first)
     assert cookie_value(duplicate) == cookie_value(first)
 
 
-def test_claim_fp_is_client_fingerprint(client, db):
-    """claim_fp 必须是服务端从连接 IP 与 UA 派生的 32 位摘要，不是请求头原文。"""
+def test_grace_marks_used_at_and_rotated_at(client, db):
+    """抢占成功的旧行必须留下 used_at 与 rotated_at；题面没有的指纹列不得再出现。"""
     issued = login(client)
-    headers = {"user-agent": "fp-test/1.0"}
-    assert refresh(client, issued.refresh_token, headers=headers).status_code == 200
+    assert refresh(client, issued.refresh_token).status_code == 200
 
     db.expire_all()
     row = db.scalar(
         select(RefreshToken).where(RefreshToken.token_hash == hash_token(issued.refresh_token))
     )
-    expected = client_fingerprint("testclient", "fp-test/1.0")
-    assert row.claim_fp == expected
-    assert len(row.claim_fp) == 32 and all(ch in "0123456789abcdef" for ch in row.claim_fp)
+    assert row.used_at is not None and row.rotated_at is not None
+    assert not hasattr(row, "claim_fp"), "题面没有 claim_fp 列"
 
 
 def test_grace_after_window_is_replay(client, db, monkeypatch):
-    """同一客户端但距 used_at 超过宽限秒数：按重放 401。"""
+    """同一令牌但距 used_at 超过宽限秒数：按重放 401。"""
     monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "0.2")
     reset_settings_cache()
     try:
@@ -122,14 +120,13 @@ def test_claim_rejects_expired_row(client, db):
     row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
     db.commit()
 
-    assert _claim(db, row, datetime.now(timezone.utc), "0" * 32) is False
+    assert _claim(db, row, datetime.now(timezone.utc)) is False
     db.rollback()
 
     rejected = refresh(client, issued.refresh_token)
     assert rejected.status_code == 401, rejected.text
     body = rejected.json()
-    assert body["error"] == "TOKEN_EXPIRED"
-    assert body["token_revoked"] is True
+    assert body["error"] == "TOKEN_EXPIRED" and body["token_revoked"] is True
 
     db.expire_all()
     old = db.get(RefreshToken, row.id)
@@ -147,19 +144,7 @@ def test_claim_expired_row_is_not_marked_used(client, db):
     row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
     db.commit()
 
-    assert _claim(db, row, datetime.now(timezone.utc), "0" * 32) is False
+    assert _claim(db, row, datetime.now(timezone.utc)) is False
     db.expire_all()
     fresh = db.get(RefreshToken, row.id)
-    assert fresh.used_at is None
-    assert fresh.rotated_at is None
-    assert fresh.claim_fp is None
-
-
-def test_client_fp_does_not_contain_raw_ip():
-    """指纹只保存二次哈希前缀，不含 IP 原文或其前 8 位。"""
-    ip = "203.0.113.77"
-    fp = client_fingerprint(ip, "pytest/1.0")
-    assert len(fp) == 32 and all(ch in "0123456789abcdef" for ch in fp)
-    assert ip not in fp and ip[:8] not in fp
-    assert client_fingerprint("203.0.113.78", "pytest/1.0") != fp
-    assert fp == client_fingerprint(ip, "pytest/1.0")
+    assert fresh.used_at is None and fresh.rotated_at is None

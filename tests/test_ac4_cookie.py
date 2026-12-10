@@ -1,15 +1,17 @@
-"""AC4：Set-Cookie 头包含 HttpOnly、Secure、SameSite=Strict。"""
+"""AC4：刷新令牌 Cookie 必须 HttpOnly + Secure + SameSite=Strict，Path=/api/iam/auth；
+访问令牌不得写 Cookie（它只在响应体里，由前端存内存）。
+"""
 from __future__ import annotations
 
 from app.token_logic import COOKIE_NAME, cookie_flags
 from tests.support import cookie_value, login, refresh, set_cookie_header
 
 
-def test_ac4_set_cookie_has_httponly_secure_samesite_strict(client):
-    """刷新与登出两条响应都必须带齐 Cookie 安全属性，且 Path 限定在 /api/iam/auth。"""
+def test_ac4_refresh_cookie_has_all_four_flags(client):
+    """一次成功刷新：Cookie 四条属性齐备，响应里只有这一条 Set-Cookie。"""
     issued = login(client)
     rotated = refresh(client, issued.refresh_token)
-    assert rotated.status_code == 200
+    assert rotated.status_code == 200, rotated.text
     header = set_cookie_header(rotated)
     flags = cookie_flags(header)
 
@@ -20,17 +22,33 @@ def test_ac4_set_cookie_has_httponly_secure_samesite_strict(client):
     assert flags["path"] == "/api/iam/auth", f"Path 不对: {header}"
     assert flags["max_age"] == "1209600", f"Cookie 有效期应为 14 天: {header}"
 
+    assert len(rotated.headers.get_list("set-cookie")) == 1
+    assert "iam_access" not in header, "访问令牌不得写 Cookie"
+
+
+def test_ac4_no_access_cookie_on_refresh_or_logout(client):
+    """刷新与登出都不得下发访问令牌 Cookie；令牌只可能是 rt。"""
+    issued = login(client)
+    rotated = refresh(client, issued.refresh_token)
     cleared = client.post("/api/iam/auth/logout", cookies={COOKIE_NAME: cookie_value(rotated)})
-    cleared_flags = cookie_flags(set_cookie_header(cleared))
-    assert cleared_flags["httponly"] is True
-    assert cleared_flags["secure"] is True
-    assert cleared_flags["samesite"].lower() == "strict"
-    assert cleared_flags["path"] == "/api/iam/auth"
-    assert cleared_flags["max_age"] == "0", "登出必须把 Cookie 立即清掉"
+    for response in (rotated, cleared):
+        names = {item.split("=", 1)[0] for item in response.headers.get_list("set-cookie")}
+        assert names <= {COOKIE_NAME}, names
+
+
+def test_ac4_logout_cookie_is_cleared(client):
+    """登出把刷新 Cookie 立即清掉（Max-Age=0），属性仍齐备。"""
+    issued = login(client)
+    rotated = refresh(client, issued.refresh_token)
+    cleared = client.post("/api/iam/auth/logout", cookies={COOKIE_NAME: cookie_value(rotated)})
+    flags = cookie_flags(set_cookie_header(cleared))
+    assert flags["max_age"] == "0", "登出必须把 Cookie 立即清掉"
+    assert flags["httponly"] is True and flags["secure"] is True
+    assert flags["samesite"].lower() == "strict" and flags["path"] == "/api/iam/auth"
 
 
 def test_ac4_flags_check_detects_insecure_cookie():
-    """反向对照：把同样的断言套在一条不安全的 Cookie 上必须报出缺项。"""
+    """反向对照：同样的断言套在一条不安全的 Cookie 上必须报出缺项。"""
     insecure = "rt=placeholder-value; Path=/; Max-Age=1209600"
     flags = cookie_flags(insecure)
     assert flags["httponly"] is False

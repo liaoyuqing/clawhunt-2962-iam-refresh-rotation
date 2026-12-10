@@ -56,9 +56,9 @@ def refresh_header(response) -> str:
     return [h for h in response.headers.get_list("set-cookie") if h.startswith("rt=")][0]
 
 
-def access_cookie(response) -> str:
-    header = [h for h in response.headers.get_list("set-cookie") if h.startswith("iam_access=")][0]
-    return header.split(";", 1)[0].split("=", 1)[1]
+def access_token(response) -> str:
+    """访问令牌只在前端内存：从响应体取。"""
+    return response.json()["access_token"]
 
 
 def login(label: str):
@@ -107,9 +107,9 @@ def main() -> int:
     assert first.status_code == 200, first.text
     rt1 = refresh_cookie(first)
     flags = cookie_flags(refresh_header(first))
-    at1 = access_cookie(first)
+    at1 = access_token(first)
     print(f"   new access={mask(at1)}  new refresh={mask(rt1)}")
-    print(f"   body={first.json()}  X-Access-Token-Expires-In={first.headers.get('X-Access-Token-Expires-In')}")
+    print(f"   body={first.json()}  set-cookie={len(first.headers.get_list('set-cookie'))} 条")
     print(f"   cookie: HttpOnly={flags['httponly']} Secure={flags['secure']} SameSite={flags['samesite']} Path={flags['path']}")
     db = get_sessionmaker()()
     try:
@@ -126,10 +126,13 @@ def main() -> int:
         cookies={"rt": rt0},
     )
     dup_rt = refresh_cookie(dup)
-    same = dup.status_code == 200 and access_cookie(dup) == at1 and dup_rt == rt1
+    same = dup.status_code == 200 and access_token(dup) == at1 and dup_rt == rt1
     print(f"   status={dup.status_code}  same_tokens={same}")
     assert same
     checks.append(("grace_same_tokens", same))
+    body_text = first.text + dup.text
+    checks.append(("body_has_no_refresh", rt1 not in body_text and not any(
+        item.startswith("iam_access=") for item in first.headers.get_list("set-cookie"))))
 
     print("== 3b. 并发宽限：两个线程同时用同一条旧令牌刷新，返回同一组令牌 ==")
     _, rt_a = login("demo-concurrent")
@@ -151,7 +154,7 @@ def main() -> int:
         thread.join(timeout=60)
     responses = list(results.values())
     statuses = sorted(r.status_code for r in responses)
-    access_set = {access_cookie(r) for r in responses}
+    access_set = {access_token(r) for r in responses}
     cookie_set = {refresh_cookie(r) for r in responses}
     concurrent_same = len(responses) == 2 and statuses == [200, 200] and len(access_set) == 1 and len(cookie_set) == 1
     print(f"   statuses={statuses}  identical_tokens={concurrent_same}")

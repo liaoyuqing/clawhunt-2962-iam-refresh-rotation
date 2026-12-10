@@ -12,7 +12,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import ipaddress
 import json
 import secrets
 import time
@@ -24,8 +23,6 @@ REFRESH_TOKEN_BYTES = 32
 REFRESH_TOKEN_LENGTH = 43  # base64url(32 bytes) 去掉填充后的长度
 COOKIE_NAME = "rt"
 COOKIE_PATH = "/api/iam/auth"
-ACCESS_COOKIE_NAME = "iam_access"
-ACCESS_COOKIE_PATH = "/api/iam"
 
 # 重放/轮换判定结果
 OUTCOME_ROTATE = "rotate"
@@ -57,37 +54,6 @@ def token_entropy_bytes(token: str) -> int:
     """解码回原始随机字节数（用于断言确实是 256 位）。"""
     padding = "=" * (-len(token) % 4)
     return len(base64.urlsafe_b64decode(token + padding))
-
-
-def client_fingerprint(ip: str | None, user_agent: str | None) -> str:
-    """请求来源指纹：IP 与 UA 各自先做 SHA-256，再组合后二次哈希。
-
-    先对 IP 单独哈希，原文不落库、不可逆；两个字段都只取摘要前缀再拼接，
-    因此指纹不能反推 IP，也不能把某字段的明文与库内指纹直接关联。
-    """
-    ip_hash = hashlib.sha256((ip or "").encode("utf-8")).hexdigest()[:16]
-    ua_hash = hashlib.sha256((user_agent or "").encode("utf-8")).hexdigest()[:16]
-    material = f"{ip_hash}|{ua_hash}"
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
-
-
-def mask_ip(value: str | None) -> str | None:
-    """落库前掩码：IPv4 保留 /24，IPv6 保留 /48；原文不写进 auth_sessions.ip。
-
-    题面要求会话行有 ip 列，这里用网络前缀形式满足 schema，同时避免保存可定位到
-    个人的完整地址。非法或空值一律返回 None，绝不把原文透传进数据库。
-    """
-    if not value:
-        return None
-    raw = value.strip()
-    if not raw:
-        return None
-    try:
-        address = ipaddress.ip_address(raw)
-    except ValueError:
-        return None
-    prefix = 24 if isinstance(address, ipaddress.IPv4Address) else 48
-    return str(ipaddress.ip_network(f"{address}/{prefix}", strict=False))
 
 
 def token_ref(token_hash: str) -> str:
@@ -254,15 +220,6 @@ def refresh_cookie_spec(value: str, max_age_seconds: int) -> CookieSpec:
 
 def clear_refresh_cookie_spec() -> CookieSpec:
     return refresh_cookie_spec("", 0)
-
-
-def access_cookie_spec(value: str, max_age_seconds: int) -> CookieSpec:
-    """访问令牌 Cookie：同样 HttpOnly/Secure/Strict，作用域覆盖 /api/iam 业务接口。"""
-    return CookieSpec(ACCESS_COOKIE_NAME, value, int(max_age_seconds), ACCESS_COOKIE_PATH)
-
-
-def clear_access_cookie_spec() -> CookieSpec:
-    return access_cookie_spec("", 0)
 
 
 def cookie_flags(set_cookie_header: str) -> dict:

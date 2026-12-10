@@ -128,14 +128,11 @@ def test_ac3_full_schema_scan_after_replay_and_grace(client, db):
         hits = [blob for blob in blobs if probe in blob]
         assert not hits, f"令牌原文出现在库内文本列（前 6 位 {probe[:6]}…）"
 
-    # 会话行不存 IP 原文：登录夹具用的 198.51.100.10 在全 schema 里 0 命中
-    raw_ip = "198.51.100.10"
-    assert not [blob for blob in blobs if raw_ip in blob], "原始 IP 出现在库内文本列"
+    # 会话行按题面原样保存 ip 与 user_agent（不掩码、不摘要）；题面没有指纹列
     session_row = db.get(AuthSession, issued.session_id)
-    assert session_row.client_fp is not None
-    assert len(session_row.client_fp) == 32
-    assert session_row.ip == "198.51.100.0/24", "会话 ip 列只能是掩码网络前缀"
-    assert raw_ip not in session_row.ip
+    assert session_row.ip == "198.51.100.10", "题面要求 ip 原样存"
+    assert session_row.user_agent == "pytest/1.0"
+    assert not hasattr(session_row, "client_fp"), "题面没有 client_fp 列"
 
     details = db.execute(text("select detail from auth_events")).scalars().all()
     assert details
