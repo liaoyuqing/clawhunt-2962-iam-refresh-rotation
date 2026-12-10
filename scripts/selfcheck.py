@@ -1,8 +1,8 @@
-"""一键自检：pytest -> 离线判定器 -> 应用契约 -> 离线 AC2 -> 重建 bundle 与摘要 -> 校验摘要 -> demo -> 凭据自检。
+"""一键自检：pytest -> 离线判定器 -> 应用契约 -> 离线 AC2 -> 重建 bundle 与摘要 -> 校验摘要 -> 宽限/重放不变量 -> 环境自检 -> demo。
 
 只用标准库；全部子进程都以仓库根目录为工作目录，不依赖外部数据库/Redis
 （测试与 demo 在缺环境变量时自动使用临时 SQLite + 进程内宽限后端）。
-任一步骤失败即以非 0 退出；全过末行固定为 SELFCHECK PASS 8/8。
+任一步骤失败即以非 0 退出；全过末行固定为 SELFCHECK PASS 9/9。
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ STEPS = [
     ("ac2_offline", [PY, "scripts/ac2_offline.py"], "RESULT: PASS"),
     ("offline_bundle", [PY, "scripts/offline_bundle.py"], "MANIFEST: files="),
     ("check_sums", [PY, "scripts/check_sums.py"], "RESULT: PASS"),
+    ("ac_invariants", [PY, "scripts/ac_invariants.py"], "RESULT: PASS"),
     ("demo_flow", [PY, "scripts/demo_flow.py"], "DEMO OK"),
     ("env_only_check", [PY, "scripts/env_only_check.py"], "RESULT: PASS"),
 ]

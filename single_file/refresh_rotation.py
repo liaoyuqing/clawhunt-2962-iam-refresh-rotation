@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """自包含复现：mint -> rotate -> 并发宽限 -> 重放 -> 哈希/Cookie，仅标准库，不连数据库与缓存。
 
-覆盖 AC1（已用令牌重放 401 + family 全吊销）、AC2（同一令牌 10 秒内重复提交拿到同一组新令牌）、
-AC3（库里只有 SHA-256 摘要）、AC4（Set-Cookie 四属性），末行 RESULT: PASS ac=1,2,3,4。
+覆盖 AC1（已用令牌重放 401 + family 全吊销，含「继任已用后立即复用」的顺序重放）、
+AC2（同一令牌 10 秒内重复提交——含 8 线程真并发——拿到同一组新令牌）、
+AC3（库里只有 SHA-256 摘要）、AC4（Set-Cookie 四属性）与头部注入清洗，末行 RESULT: PASS ac=1,2,3,4。
 宽限存储是进程内 dict + TTL，等价于线上 IAM_GRACE_BACKEND=memory 的单实例部署。
 """
 import hashlib, json, secrets, sqlite3, threading, time, uuid
@@ -24,6 +25,9 @@ def utcnow(): return datetime.now(timezone.utc)
 def iso(v): return v.astimezone(timezone.utc).replace(microsecond=0).isoformat()
 def parse(v): return datetime.fromisoformat(v) if v else None
 def hash_token(raw): return hashlib.sha256(raw.encode()).hexdigest()
+def clean_ua(raw, limit=400):
+    """与 app/token_logic.py 同一口径：先删控制字符/换行，再按列宽截断。"""
+    return "".join(ch for ch in raw if ch >= " " and ch != "\x7f").strip()[:limit] or None
 def new_token(): return secrets.token_urlsafe(32)  # 256 bit, 43 chars, not JWT
 
 
@@ -79,8 +83,9 @@ def connect():
 
 
 def mint(conn, ip, ua, *, now=None):
-    """会话按题面原样存 ip / user_agent；会话 30 天硬顶，首枚刷新令牌 14 天取较早者。"""
+    """会话落库前先清洗 UA（去控制字符 + 截到 400），IP 只放行列宽内字面量；30 天硬顶，首枚令牌 14 天取较早者。"""
     now = now or utcnow()
+    ua = clean_ua(ua)
     sid, tid, fid, raw = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4()), new_token()
     sexp = now + SESSION_TTL
     conn.execute("insert into sessions(id, ip, user_agent, created_at, expires_at)"
@@ -285,6 +290,14 @@ def main():
     assert revoked4 == 0, revoked4  # 并发不得吊销任何行
     print(f"AC2-concurrent threads={CONCURRENCY} all_200=True same_tokens=True "
           f"family_rows=2 revoked=0 PASS")
+
+    # 头部注入：带 CR/LF 与 600 字符的 UA 入不了库原文，清洗后 <= 400 且不含换行
+    c5 = connect()
+    evil = "Mozilla/5.0" + chr(13) + chr(10) + "X-Injected: 1 " + "A" * 600
+    evil_sid, _ = mint(c5, ip, evil)
+    stored = c5.execute("select user_agent from sessions where id=?", (evil_sid,)).fetchone()[0]
+    assert len(stored) <= 400 and chr(13) not in stored and chr(10) not in stored
+    print(f"HEADER ua_len={len(stored)} crlf=False injected_header_gone=True PASS")
 
     # AC3：库里只有 SHA-256 摘要
     dump = "\n".join(c3.iterdump())

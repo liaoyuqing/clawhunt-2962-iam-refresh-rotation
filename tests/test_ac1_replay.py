@@ -209,6 +209,39 @@ def test_ac1_sequential_replay_after_normal_refresh_is_401(client, db):
     assert refresh(client, latest).status_code == 401, "重放之后最新一枚也必须失效"
 
 
+def test_replay_writes_exactly_one_event(client, db, monkeypatch):
+    """顺序重放后 auth_events 里恰有一行 refresh_reuse_detected（事件独占性）。
+
+    不变量：每一次重放判定只落一条事件，宽限命中不落重放事件；这里把「挪走库里
+    已有事件」当成一个独立场景，而不是复用窗口外重放那条用例的状态。
+    """
+    issued = login(client)
+    first = refresh(client, issued.refresh_token)
+    assert first.status_code == 200, first.text
+    forward = refresh(client, cookie_value(first))
+    assert forward.status_code == 200, forward.text
+
+    replay = refresh(client, issued.refresh_token)
+    assert replay.status_code == 401, replay.text
+    assert replay.json()["error"] == "refresh_reuse_detected"
+
+    db.rollback()
+    events = list(
+        db.scalars(
+            select(AuthEvent).where(
+                AuthEvent.event_type == "refresh_reuse_detected",
+                AuthEvent.session_id == issued.session_id,
+            )
+        )
+    )
+    assert len(events) == 1, f"一次重放只落一条事件，实际 {len(events)} 条"
+    detail = events[0].detail or {}
+    assert set(detail) <= {"token_ref", "token_id", "family_id", "reason"}
+    assert issued.refresh_token not in str(detail), "事件 detail 不得含令牌原文"
+    assert events[0].family_id is not None, "重放事件必须带 family_id 便于按 family 检索"
+    assert detail.get("reason"), "重放事件必须写 reason"
+
+
 def _assert_replay_event(client, db, monkeypatch):
     """辅助：窗口外重放后 audit 事件恰一行，detail 只有 hash8 与 id。"""
     monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "1")

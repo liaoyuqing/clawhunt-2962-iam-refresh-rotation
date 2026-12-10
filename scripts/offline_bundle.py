@@ -32,14 +32,22 @@ def _manifest_files() -> list[pathlib.Path]:
     return files
 
 
+def canonical(data: bytes, suffix: str) -> bytes:
+    """清单按「折行归一成 CRLF」的字节取摘要：与 git 检出成 LF 还是 CRLF 无关。"""
+    if suffix in SUFFIXES:
+        return data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    return data
+
+
 def build_manifest() -> int:
-    """重写 SHA256SUMS：每行 `<sha256>  <相对路径>`，按路径排序。"""
+    """重写 SHA256SUMS：每行 `<sha256>  <相对路径>`，按路径排序，摘要取归一化字节。"""
     lines = []
     for path in _manifest_files():
         rel = path.relative_to(ROOT).as_posix()
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest = hashlib.sha256(canonical(path.read_bytes(), path.suffix)).hexdigest()
         lines.append(f"{digest}  {rel}")
-    (ROOT / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with open(ROOT / "SHA256SUMS", "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join(lines) + "\n")
     return len(lines)
 
 

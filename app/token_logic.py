@@ -125,6 +125,11 @@ def grace_decision(
     当成并发放过，AC1 就形同虚设。successor_used_at 不是表里的列，由调用方按
     parent_id 查继任行实时派生；判定只看服务端时间与继任状态，不看请求来源，
     客户端 IP/UA 只写库做审计，从不参与判定。
+
+    不变量（机械可验，见 tests/test_grace_boundary_matrix.py 与
+    tests/test_concurrent_then_successor_used.py）：继任已用 ⇒ 必定重放，与是否并发无关；
+    并发只在「继任仍未用」时有意义。也就是说 AC2 的宽限是 AC1 的严格子集，
+    任何「继任已用」的组合都不会返回 CONCURRENT。
     """
     if successor_used_at is not None:
         return GraceDecision.REPLAY

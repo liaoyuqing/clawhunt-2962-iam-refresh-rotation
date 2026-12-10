@@ -56,6 +56,7 @@ def _user_agent(request: Request) -> str | None:
     """User-Agent 先剥控制字符与换行，再按列宽 400 截断（见 clean_user_agent）。"""
     return clean_user_agent(request.headers.get("user-agent"), USER_AGENT_MAX)
 
+
 def _token_field(value) -> str | None:
     """递归找 JSON body 里的令牌字段名；找到即拒绝，绝不从 body 取令牌。"""
     if isinstance(value, dict):

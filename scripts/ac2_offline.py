@@ -93,21 +93,24 @@ class MemoryGraceStore:
         self._data: dict[str, tuple[float, dict]] = {}
 
     def put(self, key: str, payload: dict, ttl: float) -> None:
+        """写入结果并唤醒所有等待者（与 app/grace_store.py 的 notify_all 等价）。"""
         with self._cond:
             self._data[key] = (time.monotonic() + ttl, payload)
             self._cond.notify_all()
 
     def wait(self, key: str, timeout: float) -> dict | None:
+        """一次阻塞到 put 的通知或超时，醒来只重查一次：与 app/grace_store.py 同口径。"""
         deadline = time.monotonic() + timeout
         with self._cond:
-            while True:
-                item = self._data.get(key)
-                if item and item[0] >= time.monotonic():
-                    return item[1]
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                self._cond.wait(min(remaining, 0.05))
+            item = self._data.get(key)
+            if item is not None:
+                return item[1] if item[0] >= time.monotonic() else None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._cond.wait(remaining)
+            item = self._data.get(key)
+            return item[1] if item is not None and item[0] >= time.monotonic() else None
 
 
 def bootstrap(path: str) -> dict:
@@ -207,7 +210,9 @@ def rotate(
                 "ua": ua,
                 "body": {"access_token": access, "token_type": "Bearer", "expires_in": 900},
             }
-            store.put(key, payload, GRACE_SECONDS)
+            with store._cond:  # 放入结果再唤醒等待者，与 app/grace_store.py 一致
+                store._data[key] = (time.monotonic() + GRACE_SECONDS, payload)
+                store._cond.notify_all()
             return payload
         row = conn.execute(  # 抢占失败：重新读取赢家写下的状态
             "select * from refresh_tokens where token_hash = ?", (digest,)
