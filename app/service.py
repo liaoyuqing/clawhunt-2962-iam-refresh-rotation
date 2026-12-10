@@ -25,6 +25,8 @@ from .token_logic import (
     GraceDecision,
     RefreshState,
     absolute_session_expiry,
+    clean_ip_literal,
+    clean_user_agent,
     clear_refresh_cookie_spec,
     decide_refresh,
     grace_decision,
@@ -133,6 +135,10 @@ def issue_session(
     session_id = uuid.uuid4()
     family_id = uuid.uuid4()
     raw = new_refresh_token()
+    # 会话来源列先清洗再入库：剥控制字符、按列宽截断、ip 只收合法字面量。
+    # 调用方传多长的头都不会撞上 String(45)/String(400) 的列宽上限。
+    ip = clean_ip_literal(ip)
+    user_agent = clean_user_agent(user_agent)
     session_expires_at = absolute_session_expiry(now, settings.session_absolute_ttl_seconds)
     expires_at = min(
         sliding_expiry(now, settings.refresh_token_ttl_seconds), session_expires_at

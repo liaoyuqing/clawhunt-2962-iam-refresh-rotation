@@ -12,7 +12,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -23,6 +25,11 @@ REFRESH_TOKEN_BYTES = 32
 REFRESH_TOKEN_LENGTH = 43  # base64url(32 bytes) 去掉填充后的长度
 COOKIE_NAME = "rt"
 COOKIE_PATH = "/api/iam/auth"
+
+# 会话表两列的列宽：超长值在入库前就截断，绝不交给数据库报错。
+USER_AGENT_MAX = 400  # auth_sessions.user_agent
+IP_MAX = 45  # auth_sessions.ip（IPv6 文本最长 45 字符）
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 # 重放/轮换判定结果
 OUTCOME_ROTATE = "rotate"
@@ -61,6 +68,30 @@ def token_ref(token_hash: str) -> str:
     return "hash8:" + token_hash[:8]
 
 
+def clean_user_agent(value: str | None, max_len: int = USER_AGENT_MAX) -> str | None:
+    """先剥离控制字符与换行，再按列宽截断；空串归一成 None。
+
+    HTTP 头里 CR/LF 之外的 C0 控制字符是合法字节，原样入库既可能污染日志，
+    也可能撞上列宽上限；这里统一清洗后裁剪到 user_agent 列宽，参数再恶意也进不去。
+    """
+    if value is None:
+        return None
+    cleaned = _CONTROL_CHARS.sub("", value).strip()
+    return cleaned[:max_len] or None
+
+
+def clean_ip_literal(value: str | None, max_len: int = IP_MAX) -> str | None:
+    """只放行合法 IP 字面量且不超过列宽；其余（含超长串、域名、注入串）返回 None。"""
+    candidate = (value or "").strip()
+    if not candidate or len(candidate) > max_len:
+        return None
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    return candidate
+
+
 class GraceDecision(str, Enum):
     """已用刷新令牌的两种结局：并发重复（可复用同一组令牌）或重放（吊销全家）。"""
 
@@ -75,15 +106,25 @@ def grace_decision(
     now: datetime,
     grace_seconds: float,
 ) -> GraceDecision:
-    """宽限判定，三个输入全部由服务端可得，顺序即安全优先级：
+    """宽限判定：四个输入全部由服务端可得，顺序即安全优先级。
 
-    1) 继任令牌已被使用 -> REPLAY（旧令牌立即算重放，10 秒窗口不再豁免）；
-    2) 已用过且 0 <= now - used_at <= 宽限秒数 -> CONCURRENT（返回当时那组令牌）；
-    3) 其余（超出窗口 / 没有使用时间戳）-> REPLAY。
+    本函数只处理「已用过」的令牌，四种情形与两条 AC 的边界一一对应：
 
-    successor_used_at 不是表里的列，由调用方按 parent_id 查继任行实时派生；本函数只处理
-    「已用过」的令牌，从未使用过的令牌由 decide_refresh 直接放行轮换。判定只看服务端时间与
-    继任状态，不看请求来源：同一令牌 10 秒内重复提交就是并发，客户端指纹只写库做审计。
+    ① 继任令牌尚未使用，且 0 <= now - used_at <= grace_seconds
+       -> CONCURRENT。这是 AC2 的并发宽限：同一枚旧令牌在窗口内被重复提交
+       （多标签页同时刷新），只返回赢家已签发的同一组新令牌，不算重放、不吊销。
+    ② 继任令牌已被使用（successor_used_at 非空）
+       -> REPLAY。即使仍在 10 秒窗口内也立即算重放：旧令牌被用过、而继任者又
+       已经前进了一步，说明提交者已经落后于链，按 AC1 吊销整个 family 与会话。
+    ③ 继任令牌未使用但 now - used_at 已超窗（或 used_at 在 now 之后）
+       -> REPLAY。窗口只覆盖「同一瞬间的并发」，超窗的重复提交一律按重放处理。
+    ④ 从未使用过的令牌不走本函数，由 decide_refresh 返回 OUTCOME_ROTATE 正常轮换
+       （写 used_at、签新令牌、把继任行 parent_id 指向旧行）。
+
+    顺序不可交换：② 必须排在 ① 之前，否则「令牌被窃后立即复用」会被 10 秒窗口
+    当成并发放过，AC1 就形同虚设。successor_used_at 不是表里的列，由调用方按
+    parent_id 查继任行实时派生；判定只看服务端时间与继任状态，不看请求来源，
+    客户端 IP/UA 只写库做审计，从不参与判定。
     """
     if successor_used_at is not None:
         return GraceDecision.REPLAY

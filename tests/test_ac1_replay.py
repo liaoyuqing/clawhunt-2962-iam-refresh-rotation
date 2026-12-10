@@ -172,6 +172,45 @@ def test_ac1_replay_after_successor_used_is_rejected_within_grace_window(client,
 
 def test_replay_writes_reuse_detected_event(client, db, monkeypatch):
     """重放 401 后 auth_events 恰有一行 refresh_reuse_detected，且 detail 不含原文。"""
+    _assert_replay_event(client, db, monkeypatch)
+
+
+def test_ac1_sequential_replay_after_normal_refresh_is_401(client, db):
+    """顺序重放：先正常刷新一次，再拿旧令牌立即复用——仍在 10 秒内也必须 401 并吊销全家。
+
+    这与并发宽限是两件事：宽限只覆盖「继任令牌尚未被使用」的并发重复，一旦继任
+    令牌被使用（正常刷新前进了一步），旧令牌的任何提交都按重放处理（AC1）。
+    """
+    issued = login(client)
+    first = refresh(client, issued.refresh_token)
+    assert first.status_code == 200, first.text
+    successor = cookie_value(first)
+
+    forward = refresh(client, successor)  # 合法用户正常前进
+    assert forward.status_code == 200, forward.text
+    latest = cookie_value(forward)
+
+    stolen = refresh(client, issued.refresh_token)  # 旧令牌被窃后立即复用，距首次刷新约 0 秒
+    assert stolen.status_code == 401, stolen.text
+    body = stolen.json()
+    assert body["error"] == "refresh_reuse_detected"
+    assert body["family_revoked"] is True
+    assert issued.refresh_token not in stolen.text
+
+    db.rollback()
+    family_id = _family_of(db, issued.refresh_token)
+    family = _family_rows(db, family_id)
+    assert len(family) == 3, "三次提交只应签发两枚新令牌（含被重放拒掉的那次）"
+    assert all(row.revoked_at is not None for row in family), "重放必须吊销整条 family"
+    session_row = db.get(AuthSession, issued.session_id)
+    assert session_row.revoked_at is not None
+    assert session_row.revoke_reason == "refresh_reuse_detected"
+
+    assert refresh(client, latest).status_code == 401, "重放之后最新一枚也必须失效"
+
+
+def _assert_replay_event(client, db, monkeypatch):
+    """辅助：窗口外重放后 audit 事件恰一行，detail 只有 hash8 与 id。"""
     monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "1")
     reset_settings_cache()
     try:

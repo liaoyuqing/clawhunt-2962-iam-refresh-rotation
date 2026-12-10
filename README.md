@@ -1,6 +1,6 @@
 # IAM 刷新令牌轮换、重放检测与会话表
 
-> 无依赖自包含复现入口：`python single_file/refresh_rotation.py`（纯标准库，AC1/AC3/AC4，末行 `RESULT: PASS ac=1,3,4`；AC2 并发宽限需 Redis，见 `scripts/ac2_offline.py`）。
+> 无依赖自包含复现入口：`python single_file/refresh_rotation.py`（纯标准库，单文件、零第三方依赖，覆盖 AC1/AC2/AC3/AC4，末行 `RESULT: PASS ac=1,2,3,4`；AC2 用文件内的内存宽限存储复现）。
 
 会员空间平台的身份底座：一次登录对应一条会话（`auth_sessions`），会话下挂一条刷新令牌家族（`refresh_tokens`）。
 刷新接口每次把刷新令牌换新（一次性使用）；旧令牌被重放时立刻吊销整个家族与会话，并记审计事件。
@@ -32,13 +32,13 @@ alembic/versions/0002_refresh_claim_fp.py               历史：加过 claim_fp
 alembic/versions/0003_auth_events_and_client_fp.py      历史：auth_events 建表 + 加过 client_fp，0005 已删除
 alembic/versions/0004_session_ip.py                     auth_sessions.ip（题面要求的会话 IP 列）
 alembic/versions/0005_align_spec_columns.py             head：删除 claim_fp / client_fp，两表与题面逐列一致
-scripts/verify_offline.py   纯标准库离线自检（不连库，44 项）
+scripts/verify_offline.py   纯标准库离线自检（不连库，44 项，含状态机 9 种组合与宽限三态）
 scripts/ac2_offline.py      纯标准库离线复现 AC2：8 线程 × 8 个不同 UA 只得到一组结果
 scripts/demo_flow.py        端到端演示（无环境变量时自动用临时 SQLite）
 scripts/selfcheck.py            一键自检：pytest + 离线自检 + 离线 AC2 + demo + 环境自检
 scripts/check_body_snippets.py  校验交付正文代码块是否为仓库连续行原文
 tests/                      pytest，按 AC 编号组织
-single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/rotate/grace/replay 四段；AC1/AC3/AC4，AC2 并发见 ac2_offline.py）
+single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/rotate/grace/replay 四段 + 内存宽限存储；AC1/AC2/AC3/AC4 一次跑完）
 ```
 
 ## 数据模型
@@ -91,7 +91,7 @@ sequenceDiagram
 | 认不出的令牌 | 401 `refresh_token_unknown` | `auth_events.refresh_unknown_token` |
 | 未用过、未过期 | 200 body 只有 `access_token/token_type/expires_in`；新刷新令牌只经 Set-Cookie | 旧行 `used_at`/`rotated_at`、新行入库、`refresh_rotated`、宽限缓存 10 秒 |
 | 已用过；继任未用、≤10 秒；缓存命中 | 200 与第一次**完全相同**的访问令牌与刷新 Cookie | `refresh_grace_replay` |
-| 已用过；继任未用、≤10 秒；缓存未就绪 | 最多等 3 秒；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
+| 已用过；继任未用、≤10 秒；缓存未就绪 | 轮询等待上限 `GRACE_WAIT_SECONDS=10.0`（与窗口同宽）；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
 | 已用过；**继任已被使用** | 401 `refresh_reuse_detected`（`family_revoked: true`） | 全家 + 会话吊销、`refresh_reuse_detected` |
 | 已用过；超过 10 秒 | 401 `refresh_reuse_detected` | 同上 |
 | 刷新令牌自身过期（14 天未续） | 401 `TOKEN_EXPIRED` | 只吊销该令牌；`reason=refresh_token_expired` |
@@ -132,10 +132,10 @@ lifespan 阶段直接抛 `GraceBackendError`（错误信息点名 `redis` 与修
 git clone https://github.com/liaoyuqing/clawhunt-2962-iam-refresh-rotation
 cd clawhunt-2962-iam-refresh-rotation
 python single_file/refresh_rotation.py
-# RESULT: PASS ac=1,3,4（无依赖，先跑这一条；AC2 并发宽限见 scripts/ac2_offline.py）
+# RESULT: PASS ac=1,2,3,4（无依赖，先跑这一条；AC2 由文件内的内存宽限存储复现）
 pip install -r requirements.txt
 python -m pytest -q
-# 裸跑：44 passed, 3 skipped（3 条 PG 专用），EXIT 0；接 PG 后 47 passed
+# 裸跑：50 passed, 3 skipped（3 条 PG 专用），EXIT 0；接 PG+Redis 后 53 passed
 python scripts/ac2_offline.py
 # RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
 python scripts/verify_offline.py
@@ -162,7 +162,7 @@ alembic upgrade head
 # 4) 起服务（登录端点由登录工单提供，本服务只暴露刷新/登出）
 uvicorn app.main:app --port 8000
 
-# 5) 离线自检（不连库，纯标准库，44 项；含「导入 token_logic 后 sys.modules 无 fastapi」）
+# 5) 离线自检（不连库，纯标准库，44 项；含状态机 9 种组合、宽限三态、「导入 token_logic 后 sys.modules 无 fastapi」）
 python scripts/verify_offline.py
 
 # 5b) 离线复现 AC2（纯标准库，8 线程 × 8 个不同 UA；末行 RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401）
@@ -170,9 +170,9 @@ python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 44 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 50 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 47 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 53 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK

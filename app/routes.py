@@ -18,6 +18,10 @@ from .db import get_db
 from .models import RefreshToken
 from .service import revoke_session, rotate_refresh
 from .token_logic import (
+    IP_MAX,
+    USER_AGENT_MAX,
+    clean_ip_literal,
+    clean_user_agent,
     clear_refresh_cookie_spec,
     hash_token,
     refresh_cookie_spec,
@@ -32,20 +36,25 @@ TOKEN_BODY_KEYS = frozenset(
 
 
 def _client_ip(request: Request) -> str | None:
+    """优先取 X-Forwarded-For 首段，回退到连接对端；只接受合法 IP 字面量。
+
+    不是合法字面量就丢弃（返回 None），绝不把任意头部文本写进 45 字符的 ip 列：
+    超长或注入串在入库前就被挡掉，列宽也不会被撑破。
+    """
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
-        return forwarded.split(",")[0].strip()[:64]
-    return request.client.host[:64] if request.client else None
-
-
-_UA_MAX = 400
+        candidate = forwarded.split(",")[0].strip()
+        cleaned = clean_ip_literal(candidate, IP_MAX)
+        if cleaned is not None:
+            return cleaned
+    if request.client and request.client.host:
+        return clean_ip_literal(request.client.host, IP_MAX)
+    return None
 
 
 def _user_agent(request: Request) -> str | None:
-    """User-Agent 按题面原样入库，只按列宽 400 截断，避免超长头在数据库层报错。"""
-    value = request.headers.get("user-agent")
-    return value[:_UA_MAX] if value else None
-
+    """User-Agent 先剥控制字符与换行，再按列宽 400 截断（见 clean_user_agent）。"""
+    return clean_user_agent(request.headers.get("user-agent"), USER_AGENT_MAX)
 
 def _token_field(value) -> str | None:
     """递归找 JSON body 里的令牌字段名；找到即拒绝，绝不从 body 取令牌。"""
