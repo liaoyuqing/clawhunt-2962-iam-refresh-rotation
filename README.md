@@ -1,8 +1,10 @@
 # IAM 刷新令牌轮换、重放检测与会话表
 
+> 无依赖自包含复现入口：`python single_file/refresh_rotation.py`（纯标准库，末行 `RESULT: PASS ac=4`）。
+
 会员空间平台的身份底座：一次登录对应一条会话（`auth_sessions`），会话下挂一条刷新令牌家族（`refresh_tokens`）。
 刷新接口每次把刷新令牌换新（一次性使用）；旧令牌被重放时立刻吊销整个家族与会话，并记审计事件。
-10 秒内的并发重复请求（同一个旧令牌、同一个 X-Request-Id、继任令牌尚未被使用）不会误判为重放，而是拿到同一组新令牌。
+10 秒内的并发重复请求（同一个旧令牌、同一客户端指纹、继任令牌尚未被使用）不会误判为重放，而是拿到同一组新令牌。
 
 ## 技术栈
 
@@ -20,20 +22,21 @@ app/
   db.py            Engine / Session 工厂（lazy；SQLite 兜底时补 tz 与 WAL）
   lite.py          SQLite 兜底建表（去掉 PG 专有 CHECK，供裸跑测试/演示）
   models.py        auth_sessions / refresh_tokens / auth_events 三张表
-  token_logic.py   纯逻辑：令牌生成、SHA-256、来源指纹、IP 掩码、请求号摘要、宽限判定、滑动续期、CookieSpec（只用标准库，零 Web 框架）
+  token_logic.py   纯逻辑：令牌生成、SHA-256、来源指纹、IP 掩码、宽限判定、滑动续期、CookieSpec（只用标准库，零 Web 框架）
   grace_store.py   10 秒宽限缓存：Redis 实现 + 进程内实现（后端选择与启动自检）
   service.py       签发会话、条件更新抢占、轮换、重放吊销、事件落库
   routes.py        /api/iam/auth/* 路由
 alembic/versions/0001_auth_sessions_refresh_tokens.py   建表迁移（含索引与约束）
-alembic/versions/0002_refresh_claim_fp.py               给 refresh_tokens 加 claim_fp（宽限绑定请求号摘要）
+alembic/versions/0002_refresh_claim_fp.py               给 refresh_tokens 加 claim_fp（宽限绑定客户端指纹）
 alembic/versions/0003_auth_events_and_client_fp.py      auth_events 建表 + auth_sessions.client_fp（不存 IP 原文）
 alembic/versions/0004_session_ip.py                     auth_sessions.ip（只存 /24 或 /48 掩码）
 scripts/verify_offline.py   纯标准库离线自检（不连库，47 项）
 scripts/ac2_offline.py      纯标准库离线复现 AC2：8 线程同令牌并发只得到一组结果
 scripts/demo_flow.py        端到端演示（无环境变量时自动用临时 SQLite）
-scripts/selfcheck.py            一键自检：pytest + 离线自检 + 离线 AC2 + demo
+scripts/selfcheck.py            一键自检：pytest + 离线自检 + 离线 AC2 + demo + 环境自检
 scripts/check_body_snippets.py  校验交付正文代码块是否为仓库连续行原文
 tests/                      pytest，按 AC 编号组织
+single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/rotate/grace/replay 四段）
 ```
 
 ## 数据模型
@@ -41,7 +44,7 @@ tests/                      pytest，按 AC 编号组织
 | 表 | 关键列 | 说明 |
 | --- | --- | --- |
 | `auth_sessions` | `id`(=sid)、`org_id`、`user_id`、`device_label`、`ip`(掩码)、`client_fp`、`user_agent`、`amr`、`created_at`、`last_seen_at`、`expires_at`、`revoked_at`、`revoke_reason` | 一条登录一条会话；`id` 即访问令牌里的 `sid`；`ip` 只存 `203.0.113.0/24` 或 IPv6 `/48` 前缀，原文不落库 |
-| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`rotated_at`、`claim_fp`、`issued_at`、`expires_at`、`used_at`、`revoked_at` | 只存摘要；继任行用 `parent_id` 指向旧行；`claim_fp` 是首次轮换的 `X-Request-Id` 摘要（不存原文）；「继任是否已用」运行期按 `parent_id` 派生 |
+| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`rotated_at`、`claim_fp`、`issued_at`、`expires_at`、`used_at`、`revoked_at` | 只存摘要；继任行用 `parent_id` 指向旧行；`claim_fp` 是首次轮换时的客户端指纹（服务端由 IP/UA 派生，不存 IP/UA 原文）；「继任是否已用」运行期按 `parent_id` 派生 |
 | `auth_events` | `event_type`、`session_id`、`family_id`、`detail`(JSONB)、`created_at` | 审计流水；`detail` 里只放 id、`token_ref`（`hash8:<摘要前 8 位>`）、`reason`，不落 IP/UA 原文 |
 
 三张表都带 `id`(UUID) / `org_id` / `created_at` / `updated_at` / `deleted_at`（`auth_events` 为事件表，按约定保留 `org_id`/`created_at`/`updated_at`）。
@@ -58,20 +61,20 @@ tests/                      pytest，按 AC 编号组织
   +--> Set-Cookie: rt=R0 (HttpOnly; Secure; SameSite=Strict; Path=/api/iam/auth)
        body: { ok: true }（不含任何令牌字段；access 15min 只走 Cookie）
 
-POST /api/iam/auth/refresh  (Cookie: rt=R0; X-Request-Id: req-<8..64 字符>)
+POST /api/iam/auth/refresh  (Cookie: rt=R0；客户端指纹由服务端从连接 IP 与 UA 派生)
   |
-  +-- R0.used_at IS NULL ----> UPDATE ... SET used_at=now, rotated_at=now, claim_fp=:req_fp
+  +-- R0.used_at IS NULL ----> UPDATE ... SET used_at=now, rotated_at=now, claim_fp=:client_fp
   |                            WHERE id=R0.id AND used_at IS NULL  (RETURNING id 有行才算抢到)
   |                            +--> 新 R1 入库 (parent_id = R0.id, expires_at = min(now+14d, T0+30d))
   |                            +--> 新 access Cookie + 新 refresh Cookie R1（body 仍只有 ok/rotated）
-  |                            +--> Redis 暂存这组结果 10 秒 (key = grace:<sha256(R0)>:<sha256(req_id)[:32]>)
+  |                            +--> Redis 暂存这组结果 10 秒 (key = grace:<sha256(R0)>)
   |
   +-- R0.used_at 非空 ----> 三态判定：
-       |   R1 未用过 (parent_id=R0.id -> used_at IS NULL) 且 0 <= now - rotated_at <= 10s
-       |   且 claim_fp == 当前 X-Request-Id 摘要                             -> duplicate
+       |   R1 未用过 (parent_id=R0.id -> used_at IS NULL) 且 0 <= now - used_at <= 10s
+       |   且 claim_fp == 当前客户端指纹                             -> duplicate
        |        -> 等/读 Redis 里赢家那组结果，原样返回（不判重放）
        |   R1 已被使用 (parent_id 指向的行 used_at 非空)                      -> replay
-       |   请求号不同 / now - rotated_at > 10s                              -> replay
+       |   客户端指纹不同 / now - used_at > 10s                              -> replay
        |
        +--> replay：401 refresh_reuse_detected
             +--> 该 family 全部 refresh_tokens.revoked_at 置位
@@ -91,13 +94,12 @@ T0 + 30 天 ----> 会话硬顶：任何刷新都 401 session_expired，并吊销
 | 输入状态 | 响应 | 副作用 |
 | --- | --- | --- |
 | 请求体出现令牌字段 | 400 `TOKEN_IN_BODY_REJECTED` | 不读 body，不改库 |
-| 缺 `X-Request-Id` 或长度不在 8–64 | 400 `INVALID_REQUEST_ID` | 无 |
 | 没带 Cookie | 401 `refresh_token_missing` | 无 |
 | 认不出的令牌 | 401 `refresh_token_unknown` | `auth_events.refresh_unknown_token` |
 | 未用过、未过期 | 200 `{"ok":true,"rotated":true}`；新 access/refresh 只经 Set-Cookie | 旧行 `used_at`/`rotated_at`/`claim_fp`、新行入库、`refresh_rotated`、宽限缓存 10 秒 |
-| 已用过；继任未用、≤10 秒、请求号相同；缓存命中 | 200 与第一次**完全相同**的 Cookie；body 仍只有 ok/rotated | `refresh_grace_replay` |
-| 已用过；继任未用、≤10 秒、请求号相同；缓存未就绪 | 最多等 3 秒；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
-| 已用过；请求号与首次轮换不同 | 401 `refresh_reuse_detected` | 全家 + 会话吊销；`reason=request_id_mismatch` |
+| 已用过；继任未用、≤10 秒、客户端指纹相同；缓存命中 | 200 与第一次**完全相同**的 Cookie；body 仍只有 ok/rotated | `refresh_grace_replay` |
+| 已用过；继任未用、≤10 秒、客户端指纹相同；缓存未就绪 | 最多等 3 秒；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
+| 已用过；客户端指纹与首次轮换不同 | 401 `refresh_reuse_detected` | 全家 + 会话吊销；`reason=client_fingerprint_mismatch` |
 | 已用过；**继任已被使用** | 401 `refresh_reuse_detected`（`family_revoked: true`） | 全家 + 会话吊销、`refresh_reuse_detected` |
 | 已用过；超过 10 秒 | 401 `refresh_reuse_detected` | 同上 |
 | 令牌过期（14 天未续） | 401 `session_expired` | 全家 + 会话吊销；`reason=refresh_expired` |
@@ -131,9 +133,10 @@ iam_access=<HS256 紧凑令牌>; Path=/api/iam; Max-Age=900; HttpOnly; Secure; S
 3. **10 秒结果缓存**：赢家把「新 access + 新 refresh」整组写进 Redis，输家在窗口内读到同一组值。
 
 关键约束：**宽限不是幂等**。输家必须再判一次——只有「继任行经 `parent_id` 查出来的
-`used_at` 仍为空」「`0 <= now - rotated_at <= 10s`」「`claim_fp` 与当前 X-Request-Id 摘要相同」同时成立
-才允许复用缓存。继任令牌一旦被使用，或请求号不同，旧令牌的任何提交都必须按重放处理。
-请求号绑定堵住了「攻击者拿到旧令牌，在 10 秒内抢先重放也能复用结果」的绕过路径。
+`used_at` 仍为空」「`0 <= now - used_at <= 10s`」「`claim_fp` 与当前客户端指纹相同」同时成立
+才允许复用缓存。继任令牌一旦被使用，或客户端指纹不同，旧令牌的任何提交都必须按重放处理。
+指纹绑定堵住了「攻击者拿到旧令牌，在 10 秒内从另一来源抢先重放也能复用结果」的绕过路径；
+判定不读取任何自定义请求头，四个条件全部由服务端取得。
 
 ### 宽限后端选择（不静默降级）
 
@@ -155,6 +158,8 @@ lifespan 阶段直接抛 `GraceBackendError`（错误信息点名 `redis` 与修
 ```bash
 git clone https://github.com/liaoyuqing/clawhunt-2962-iam-refresh-rotation
 cd clawhunt-2962-iam-refresh-rotation
+python single_file/refresh_rotation.py
+# RESULT: PASS ac=4（无依赖，先跑这一条）
 pip install -r requirements.txt
 python -m pytest -q
 # 判据是 EXIT 0 与 0 failed（条数随 commit 变化，本正文对应 commit 的实测见下）

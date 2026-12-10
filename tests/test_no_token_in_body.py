@@ -49,7 +49,6 @@ def test_token_in_body_is_rejected(client):
             "/api/iam/auth/refresh",
             json={field: issued.refresh_token},
             cookies={"rt": issued.refresh_token},
-            headers={"X-Request-Id": "req-body-0001"},
         )
         assert response.status_code == 400, response.text
         assert response.json()["error"] == "TOKEN_IN_BODY_REJECTED"

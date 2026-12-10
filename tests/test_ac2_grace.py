@@ -1,4 +1,4 @@
-"""AC2 宽限：同一 X-Request-Id、窗口过期、继任派生与过期行不能被 claim。"""
+"""AC2 宽限：全部条件由服务端派生，不依赖任何自定义请求头。"""
 from __future__ import annotations
 
 import time
@@ -9,20 +9,31 @@ from sqlalchemy import select
 from app.config import reset_settings_cache
 from app.models import AuthSession, RefreshToken
 from app.service import _claim
-from app.token_logic import client_fingerprint, hash_token, request_fingerprint
+from app.token_logic import client_fingerprint, hash_token
 from tests.support import ACCESS_COOKIE_NAME, cookie_value, login, refresh
 
 
-def test_grace_requires_same_request_id(client, db):
-    """换一个 X-Request-Id 重放旧令牌：即使仍在窗口内也 401，family 与会话全吊销。"""
+def test_grace_does_not_require_custom_header(client, db):
+    """不带任何自定义头：同一令牌同客户端重试仍返回同一组令牌。"""
     issued = login(client)
-    first = refresh(client, issued.refresh_token, request_id="req-aaaaaaaa")
+    first = refresh(client, issued.refresh_token)
+    duplicate = refresh(client, issued.refresh_token)
+    assert first.status_code == duplicate.status_code == 200, duplicate.text
+    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
+    assert cookie_value(duplicate) == cookie_value(first)
+
+
+def test_grace_rejects_different_client_fingerprint(client, db):
+    """同一令牌但 UA 变化（指纹不同）：即使仍在 10 秒内也 401 并吊销全家。"""
+    issued = login(client)
+    first = refresh(client, issued.refresh_token)
     assert first.status_code == 200, first.text
 
-    replay = refresh(client, issued.refresh_token, request_id="req-bbbbbbbb")
+    replay = refresh(client, issued.refresh_token, headers={"user-agent": "attacker/1.0"})
     assert replay.status_code == 401, replay.text
-    assert replay.json()["error"] == "refresh_reuse_detected"
-    assert replay.json()["family_revoked"] is True
+    body = replay.json()
+    assert body["error"] == "refresh_reuse_detected"
+    assert body["family_revoked"] is True
 
     db.expire_all()
     old = db.scalar(
@@ -35,50 +46,63 @@ def test_grace_requires_same_request_id(client, db):
     assert session_row.revoke_reason == "refresh_reuse_detected"
 
 
-def test_grace_same_request_id_returns_same_tokens(client, db):
-    """同一令牌 + 同一 X-Request-Id 在窗口内重复提交：200，拿到同一组令牌。"""
+def test_grace_same_fingerprint_returns_same_tokens(client, db):
+    """两端都带同一个 UA：指纹一致，重试命中宽限并返回同一组新令牌。"""
     issued = login(client)
-    first = refresh(client, issued.refresh_token, request_id="req-same-0001")
-    duplicate = refresh(client, issued.refresh_token, request_id="req-same-0001")
+    headers = {"user-agent": "browser/9.9"}
+    first = refresh(client, issued.refresh_token, headers=headers)
+    duplicate = refresh(client, issued.refresh_token, headers=headers)
     assert first.status_code == duplicate.status_code == 200, duplicate.text
     assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
     assert cookie_value(duplicate) == cookie_value(first)
 
 
-def test_different_request_id_within_window_is_replay(client, db):
-    """同一令牌 + 不同请求号，即使距首次轮换不足 10 秒也必须重放 401 并吊销全家。"""
+def test_grace_window_uses_used_at_not_rotated_at(client, db):
+    """窗口按 now-used_at 计算：即使 rotated_at 被写成很久以前，仍应命中宽限。"""
     issued = login(client)
-    first = refresh(client, issued.refresh_token, request_id="req-first-001")
+    headers = {"user-agent": "clock/1.0"}
+    first = refresh(client, issued.refresh_token, headers=headers)
     assert first.status_code == 200, first.text
-    assert cookie_value(first) != issued.refresh_token
-
-    replay = refresh(client, issued.refresh_token, request_id="req-second-02")
-    assert replay.status_code == 401, replay.text
-    body = replay.json()
-    assert body["error"] == "refresh_reuse_detected"
-    assert body["family_revoked"] is True
 
     db.expire_all()
-    family_id = db.scalar(
-        select(RefreshToken.family_id).where(
-            RefreshToken.token_hash == hash_token(issued.refresh_token)
-        )
+    row = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(issued.refresh_token))
     )
-    family = list(db.scalars(select(RefreshToken).where(RefreshToken.family_id == family_id)))
-    assert family and all(row.revoked_at is not None for row in family)
+    row.rotated_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    db.commit()
+
+    duplicate = refresh(client, issued.refresh_token, headers=headers)
+    assert duplicate.status_code == 200, duplicate.text
+    assert cookie_value(duplicate, ACCESS_COOKIE_NAME) == cookie_value(first, ACCESS_COOKIE_NAME)
+    assert cookie_value(duplicate) == cookie_value(first)
 
 
-def test_grace_after_rotated_at_window_is_replay(client, db, monkeypatch):
-    """同一请求号但距 rotated_at 超过宽限秒数：仍按重放 401。"""
+def test_claim_fp_is_client_fingerprint(client, db):
+    """claim_fp 必须是服务端从连接 IP 与 UA 派生的 32 位摘要，不是请求头原文。"""
+    issued = login(client)
+    headers = {"user-agent": "fp-test/1.0"}
+    assert refresh(client, issued.refresh_token, headers=headers).status_code == 200
+
+    db.expire_all()
+    row = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(issued.refresh_token))
+    )
+    expected = client_fingerprint("testclient", "fp-test/1.0")
+    assert row.claim_fp == expected
+    assert len(row.claim_fp) == 32 and all(ch in "0123456789abcdef" for ch in row.claim_fp)
+
+
+def test_grace_after_window_is_replay(client, db, monkeypatch):
+    """同一客户端但距 used_at 超过宽限秒数：按重放 401。"""
     monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "0.2")
     reset_settings_cache()
     try:
         issued = login(client)
-        first = refresh(client, issued.refresh_token, request_id="req-window-01")
+        first = refresh(client, issued.refresh_token)
         assert first.status_code == 200, first.text
         rotated = cookie_value(first)
         time.sleep(0.4)
-        replay = refresh(client, issued.refresh_token, request_id="req-window-01")
+        replay = refresh(client, issued.refresh_token)
         assert replay.status_code == 401, replay.text
         assert replay.json()["family_revoked"] is True
         assert refresh(client, rotated).status_code == 401
@@ -138,13 +162,3 @@ def test_client_fp_does_not_contain_raw_ip():
     assert ip not in fp and ip[:8] not in fp
     assert client_fingerprint("203.0.113.78", "pytest/1.0") != fp
     assert fp == client_fingerprint(ip, "pytest/1.0")
-
-
-def test_request_fp_does_not_contain_raw_request_id():
-    """请求号落库前同样只存 32 位摘要，原文不出现在 claim_fp 里。"""
-    request_id = "req-secret-0123456789"
-    fp = request_fingerprint(request_id)
-    assert len(fp) == 32 and all(ch in "0123456789abcdef" for ch in fp)
-    assert request_id not in fp and request_id[:8] not in fp
-    assert fp == request_fingerprint(request_id)
-    assert fp != request_fingerprint("req-secret-0123456780")

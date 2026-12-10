@@ -37,7 +37,6 @@ def test_ac2_two_concurrent_refresh_requests_get_identical_tokens(client, db):
             results[name] = thread_client.post(
                 "/api/iam/auth/refresh",
                 cookies={"rt": issued.refresh_token},
-                headers={"X-Request-Id": "req-thread-0001"},
             )
 
     threads = [threading.Thread(target=worker, args=(f"t{i}",)) for i in range(2)]
@@ -73,19 +72,16 @@ def test_ac2_concurrent_double_submit_does_not_revoke_session(client, db):
     first = client.post(
         "/api/iam/auth/refresh",
         cookies={"rt": issued.refresh_token},
-        headers={"X-Request-Id": "req-double-0001"},
     )
     second = client.post(
         "/api/iam/auth/refresh",
         cookies={"rt": issued.refresh_token},
-        headers={"X-Request-Id": "req-double-0001"},
     )
     assert first.status_code == second.status_code == 200
     carried = cookie_value(first)
     third = client.post(
         "/api/iam/auth/refresh",
         cookies={"rt": carried},
-        headers={"X-Request-Id": "req-double-0002"},
     )
     assert third.status_code == 200, third.text
 
@@ -174,7 +170,6 @@ def test_ac2_memory_backend_single_instance_returns_identical_tokens(
                     thread_client.post(
                         "/api/iam/auth/refresh",
                         cookies={"rt": issued.refresh_token},
-                        headers={"X-Request-Id": "req-memory-0001"},
                     )
                 )
 

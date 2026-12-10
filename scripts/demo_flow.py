@@ -103,7 +103,6 @@ def main() -> int:
     first = client.post(
         "/api/iam/auth/refresh",
         cookies={"rt": rt0},
-        headers={"X-Request-Id": "demo-rotate-01"},
     )
     assert first.status_code == 200, first.text
     rt1 = refresh_cookie(first)
@@ -125,7 +124,6 @@ def main() -> int:
     dup = client.post(
         "/api/iam/auth/refresh",
         cookies={"rt": rt0},
-        headers={"X-Request-Id": "demo-rotate-01"},
     )
     dup_rt = refresh_cookie(dup)
     same = dup.status_code == 200 and access_cookie(dup) == at1 and dup_rt == rt1
@@ -144,7 +142,6 @@ def main() -> int:
             results[name] = thread_client.post(
                 "/api/iam/auth/refresh",
                 cookies={"rt": rt_a},
-                headers={"X-Request-Id": "demo-concurrent-1"},
             )
 
     threads = [threading.Thread(target=worker, args=(f"t{i}",)) for i in range(2)]
@@ -166,7 +163,6 @@ def main() -> int:
     replay = client.post(
         "/api/iam/auth/refresh",
         cookies={"rt": rt0},
-        headers={"X-Request-Id": "demo-replay-01"},
     )
     print(f"   status={replay.status_code}  body={replay.json()}")
     assert replay.status_code == 401 and replay.json()["family_revoked"] is True
@@ -176,7 +172,6 @@ def main() -> int:
     sibling = client.post(
         "/api/iam/auth/refresh",
         cookies={"rt": rt1},
-        headers={"X-Request-Id": "demo-sibling-1"},
     )
     print(f"   status={sibling.status_code}  error={sibling.json().get('error')}")
     assert sibling.status_code == 401

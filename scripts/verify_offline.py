@@ -30,6 +30,7 @@ from app.token_logic import (  # noqa: E402
     absolute_session_expiry,
     capped_expiry,
     clear_refresh_cookie_spec,
+    client_fingerprint,
     cookie_flags,
     decide_refresh,
     grace_decision,
@@ -37,7 +38,6 @@ from app.token_logic import (  # noqa: E402
     mask_ip,
     new_refresh_token,
     refresh_cookie_spec,
-    request_fingerprint,
     sign_access_token,
     token_entropy_bytes,
     token_ref,
@@ -78,14 +78,18 @@ def main() -> int:
     check("hash is deterministic", hash_token(token) == hash_token(token))
     check("different tokens hash differently", hash_token(token) != hash_token(new_refresh_token()))
 
-    # 2b) IP 掩码与请求号摘要：原文都不落库
-    request_id = "req-offline-0001"
-    request_fp = request_fingerprint(request_id)
+    # 2b) IP 掩码与客户端指纹：原文都不落库
+    client_fp = client_fingerprint("203.0.113.77", "offline/1.0")
     check(
-        "request id digest is 32 hex chars and hides raw value",
-        len(request_fp) == 32
-        and all(c in "0123456789abcdef" for c in request_fp)
-        and request_id not in request_fp,
+        "client fingerprint is 32 hex chars and hides ip/ua",
+        len(client_fp) == 32
+        and all(c in "0123456789abcdef" for c in client_fp)
+        and "203.0.113.77" not in client_fp
+        and "offline/1.0" not in client_fp,
+    )
+    check(
+        "client fingerprint changes with user-agent",
+        client_fingerprint("203.0.113.77", "offline/2.0") != client_fp,
     )
     check("IPv4 is masked to /24", mask_ip("203.0.113.77") == "203.0.113.0/24")
     check("IPv6 is masked to /48", mask_ip("2001:db8:abcd:1234::1") == "2001:db8:abcd::/48")
@@ -181,7 +185,7 @@ def main() -> int:
         isinstance(
             _raised_by(
                 lambda: grace_decision(
-                    used_at=None, rotated_at=None, successor_used_at=None,
+                    used_at=None, successor_used_at=None,
                     now=now, grace_seconds=10,
                 )
             ),
@@ -190,43 +194,38 @@ def main() -> int:
     )
     check(
         "used token, successor unused, 3s ago -> concurrent",
-        grace_decision(used_at=now - timedelta(seconds=3), rotated_at=now - timedelta(seconds=3),
+        grace_decision(used_at=now - timedelta(seconds=3),
                        successor_used_at=None, now=now, grace_seconds=10)
         is GraceDecision.CONCURRENT,
     )
     check(
-        "used token, 3s ago, different request id -> replay",
-        grace_decision(used_at=now - timedelta(seconds=3), rotated_at=now - timedelta(seconds=3),
+        "used token, 3s ago, different client -> replay",
+        grace_decision(used_at=now - timedelta(seconds=3),
                        successor_used_at=None, now=now, grace_seconds=10,
-                       same_request=False)
+                       same_client=False)
         is GraceDecision.REPLAY,
     )
     check(
         "used token, successor unused, exactly 10s -> concurrent",
-        grace_decision(used_at=now - timedelta(seconds=10), rotated_at=now - timedelta(seconds=10),
+        grace_decision(used_at=now - timedelta(seconds=10),
                        successor_used_at=None, now=now, grace_seconds=10)
         is GraceDecision.CONCURRENT,
     )
     check(
         "used token, successor unused, 10.5s ago -> replay",
-        grace_decision(used_at=now - timedelta(seconds=10.5), rotated_at=now - timedelta(seconds=10.5),
+        grace_decision(used_at=now - timedelta(seconds=10.5),
                        successor_used_at=None, now=now, grace_seconds=10)
         is GraceDecision.REPLAY,
     )
     check(
-        "used token without rotation timestamp -> replay",
-        grace_decision(used_at=now, rotated_at=None, successor_used_at=None,
-                       now=now, grace_seconds=10) is GraceDecision.REPLAY,
-    )
-    check(
         "successor already used, 1s ago -> replay (grace does not apply)",
-        grace_decision(used_at=now - timedelta(seconds=1), rotated_at=now - timedelta(seconds=1),
+        grace_decision(used_at=now - timedelta(seconds=1),
                        successor_used_at=now - timedelta(seconds=0.5),
                        now=now, grace_seconds=10) is GraceDecision.REPLAY,
     )
     check(
         "successor already used long ago -> replay",
-        grace_decision(used_at=now - timedelta(days=2), rotated_at=now - timedelta(days=2),
+        grace_decision(used_at=now - timedelta(days=2),
                        successor_used_at=now - timedelta(days=2),
                        now=now, grace_seconds=10) is GraceDecision.REPLAY,
     )

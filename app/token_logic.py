@@ -71,14 +71,6 @@ def client_fingerprint(ip: str | None, user_agent: str | None) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
-def request_fingerprint(request_id: str) -> str:
-    """把 X-Request-Id 收敛成 32 位十六进制摘要后再入库/进缓存键。
-
-    宽限只认同一请求号；库里只存摘要，原始请求号不落库，也不进审计事件。
-    """
-    return hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:32]
-
-
 def mask_ip(value: str | None) -> str | None:
     """落库前掩码：IPv4 保留 /24，IPv6 保留 /48；原文不写进 auth_sessions.ip。
 
@@ -113,31 +105,29 @@ class GraceDecision(str, Enum):
 def grace_decision(
     *,
     used_at: datetime | None,
-    rotated_at: datetime | None,
     successor_used_at: datetime | None,
     now: datetime,
     grace_seconds: float,
-    same_request: bool = True,
+    same_client: bool = True,
 ) -> GraceDecision:
-    """宽限判定，分支顺序即安全优先级，顺序不可交换：
+    """宽限判定，四条全部由服务端可得，顺序即安全优先级：
 
     1) 继任令牌已被使用 -> REPLAY（旧令牌立即算重放，10 秒窗口不再豁免）；
-    2) X-Request-Id 与首次轮换不一致 -> REPLAY（偷到旧令牌也不能复用结果）；
-    3) 已用过且距轮换不超过宽限秒数 -> CONCURRENT（返回当时那组令牌）；
-    4) 其余（超出窗口 / 没有轮换时间戳）-> REPLAY。
+    2) 请求来源指纹与首次使用不一致 -> REPLAY（偷到旧令牌也不能复用结果）；
+    3) 已用过且 now - used_at 不超过宽限秒数 -> CONCURRENT（返回当时那组令牌）；
+    4) 其余（超出窗口 / 没有使用时间戳）-> REPLAY。
 
     successor_used_at 不是表里的列，由调用方按 parent_id 查继任行实时派生；本函数只处理
-    「已用过」的令牌，从未使用过的令牌由 decide_refresh 直接放行轮换。
+    「已用过」的令牌，从未使用过的令牌由 decide_refresh 直接放行轮换。不读取任何自定义
+    请求头：same_client 来自服务端连接信息与 UA 派生的 client_fingerprint。
     """
     if successor_used_at is not None:
         return GraceDecision.REPLAY
     if used_at is None:
         raise ValueError("grace_decision applies only to used refresh tokens")
-    if rotated_at is None:
+    if not same_client:
         return GraceDecision.REPLAY
-    if not same_request:
-        return GraceDecision.REPLAY
-    delta = (now - rotated_at).total_seconds()
+    delta = (now - used_at).total_seconds()
     if 0 <= delta <= grace_seconds:
         return GraceDecision.CONCURRENT
     return GraceDecision.REPLAY

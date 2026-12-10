@@ -16,8 +16,6 @@ from app.token_logic import iso
 
 COOKIE_NAME = "rt"
 ACCESS_COOKIE_NAME = "iam_access"
-REQUEST_ID_HEADER = "X-Request-Id"
-DEFAULT_REQUEST_ID = "req-00000001"
 
 
 @dataclass
@@ -83,12 +81,8 @@ def refresh(
     client: TestClient,
     token: str | None,
     *,
-    request_id: str = DEFAULT_REQUEST_ID,
     headers: dict[str, str] | None = None,
 ):
     """按工作台 Web 端的方式只用 Cookie 调刷新接口。"""
     cookies = {COOKIE_NAME: token} if token else {}
-    merged = {REQUEST_ID_HEADER: request_id}
-    if headers:
-        merged.update(headers)
-    return client.post("/api/iam/auth/refresh", cookies=cookies, headers=merged)
+    return client.post("/api/iam/auth/refresh", cookies=cookies, headers=headers or {})
