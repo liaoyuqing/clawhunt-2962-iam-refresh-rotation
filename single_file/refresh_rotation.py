@@ -32,7 +32,8 @@ class GraceStore:
 
     put/get 都在同一把锁内完成，读到的要么是完整结果要么是 None，不存在半写状态。
     wait() 是并发分支必须走的那条路：抢到轮换权的一方还没写结果时，后来者等在条件变量上，
-    直到结果落库或等待上限耗尽，绝不把「结果还没写」当成重放。
+    一次等待到点或到通知（put 的 notify_all），醒来重查一次：命中且未过期就返回，
+    条目存在但已过期就返回 None；无定间隔唤醒，不做 40ms 节奏的轮询。
     """
 
     def __init__(self, ttl=GRACE):
@@ -53,17 +54,21 @@ class GraceStore:
             return item[1]
 
     def wait(self, key, timeout=GRACE, now=None):
-        """等首请求把结果写进来；命中即返回，超时才返回 None。"""
+        """一次等待到点或到通知，无定间隔唤醒；醒来重查一次结果。"""
         deadline = time.monotonic() + timeout
         with self._ready:
-            while True:
-                item = self.items.get(key)
-                if item is not None and item[0] >= (now or utcnow()).timestamp():
-                    return item[1]
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                self._ready.wait(min(remaining, 0.04))
+            item = self.items.get(key)
+            if item is not None:
+                # 已有条目：未过期直接返回，已过期按「无结果」处理，不再等
+                return item[1] if item[0] >= (now or utcnow()).timestamp() else None
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining == 0:
+                return None
+            self._ready.wait(remaining)  # 阻塞到 put 的 notify_all 或超时，只醒一次
+            item = self.items.get(key)
+            if item is not None and item[0] >= (now or utcnow()).timestamp():
+                return item[1]
+            return None
 
 
 def connect():

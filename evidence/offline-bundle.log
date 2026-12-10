@@ -1,14 +1,13 @@
-# offline bundle evidence (r32)
-date: 2026-12-10T22:22+08:00
+# offline bundle evidence (r33)
+date: 2026-12-10T22:37+08:00
 python: Python 3.11.9
-repo commit: pre-push working tree (SHA256SUMS rebuilt after the last edit)
 bundle: artifacts/offline-bundle.zip
-bundle sha256: 6419086e7ac443b8ab41a5e34bd56cf73ad559a83abfdb790c2499c0b47690ce
-bundle bytes: 12810
+bundle sha256: 249230cca74fe8976314eb3dfdacf4c3abb1f02a27fdfd75227cc40c9fd066f2
+bundle bytes: 12999
 extracted into a fresh empty directory: no network, no database, no third-party package
   OFFLINE-README.txt 391
-  refresh_rotation.py 16224
-  SHA256SUMS 4092
+  refresh_rotation.py 16642
+  SHA256SUMS 4184
   verify_offline.py 12282
 
 == python verify_offline.py (inside the extracted bundle) ==
@@ -33,5 +32,5 @@ RESULT: PASS ac=1,2,3,4
 exit=0
 
 == python scripts/check_sums.py (repository root) ==
-RESULT: PASS files=45
+RESULT: PASS files=46
 exit=0
