@@ -188,6 +188,64 @@ def test_ac2_memory_backend_single_instance_returns_identical_tokens(
         reset_settings_cache()
         reset_grace_store()
 
+def test_ac2_memory_store_multi_thread_identical_tokens(client, monkeypatch):
+    """内存宽限存储 + 多线程：并发请求必须等待首枚结果并复用，不得判重放。
+
+    不依赖 PG 行锁：服务端用条件 UPDATE 抢占，输家等宽限缓存写入后复用同一组令牌。
+    """
+    monkeypatch.setenv("IAM_GRACE_BACKEND", "memory")
+    monkeypatch.setenv("IAM_REFRESH_GRACE_SECONDS", "10")
+    reset_settings_cache()
+    reset_grace_store()
+    threads_n = 6
+    try:
+        assert get_grace_store().backend == "memory"
+        issued = login(client)
+        barrier = threading.Barrier(threads_n)
+        results: list = []
+        errors: list = []
+
+        def worker() -> None:
+            from fastapi.testclient import TestClient
+
+            from app.main import app
+
+            try:
+                with TestClient(app) as thread_client:
+                    barrier.wait(timeout=15)
+                    results.append(
+                        thread_client.post(
+                            "/api/iam/auth/refresh",
+                            cookies={"rt": issued.refresh_token},
+                            headers={"user-agent": "concurrent/worker"},
+                        )
+                    )
+            except BaseException as exc:  # 线程异常必须回传，否则会被静默吞掉
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(threads_n)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert not errors, errors
+        assert len(results) == threads_n, len(results)
+        assert [r.status_code for r in results] == [200] * threads_n, [
+            r.text for r in results
+        ]
+        assert len({access_token(r) for r in results}) == 1, "并发必须复用同一枚访问令牌"
+        assert len({cookie_value(r) for r in results}) == 1, "并发必须复用同一枚刷新令牌"
+        assert not [
+            r
+            for r in results
+            if r.json().get("error") == "refresh_reuse_detected"
+        ], "并发重复不得被判成重放"
+    finally:
+        monkeypatch.undo()
+        reset_settings_cache()
+        reset_grace_store()
+
+
 def test_grace_concurrent_only_before_successor_used(client, db):
     """继任令牌尚未使用：同请求号重复提交返回同一组令牌，且经 parent_id 派生仍是未使用。"""
     issued = login(client)

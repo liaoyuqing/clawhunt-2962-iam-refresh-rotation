@@ -1,4 +1,42 @@
-﻿[PASS] 39. grace decision only applies to used tokens
+﻿[PASS] 01. token logic imports no fastapi
+[PASS] 02. refresh token length is 43 chars
+[PASS] 03. refresh token entropy is 32 bytes (256 bit)
+[PASS] 04. refresh token is not a JWT (no dots)
+[PASS] 05. 2000 draws are all distinct
+[PASS] 06. hash matches known sha256 vector
+[PASS] 07. hash length is 64 hex chars
+[PASS] 08. hash is deterministic
+[PASS] 09. different tokens hash differently
+[PASS] 10. no access cookie spec in token logic
+[PASS] 11. refresh cookie is the only token cookie
+[PASS] 12. unknown token -> unknown
+[PASS] 13. revoked token -> revoked
+[PASS] 14. used token inside grace with cached result -> grace replay
+[PASS] 15. used token inside grace without cached result -> in progress
+[PASS] 16. used token after grace window -> reuse
+[PASS] 17. fresh token -> rotate
+[PASS] 18. expired token -> TOKEN_EXPIRED
+[PASS] 19. session revoked beats fresh token
+[PASS] 20. session absolute 30d cap -> session expired
+[PASS] 21. sliding expiry is 14 days when cap is far
+[PASS] 22. expiry is capped at session created_at + 30 days
+[PASS] 23. absolute session expiry is created_at + 30 days
+[PASS] 24. access token has 3 segments
+[PASS] 25. valid token verifies
+[PASS] 26. tampered token is rejected
+[PASS] 27. wrong secret is rejected
+[PASS] 28. expired token is rejected
+[PASS] 29. cookie spec carries HttpOnly+Secure+Strict+Path
+[PASS] 30. cleared cookie spec has max_age 0
+[PASS] 31. cookie has HttpOnly
+[PASS] 32. cookie has Secure
+[PASS] 33. cookie SameSite is Strict
+[PASS] 34. cookie Path is /api/iam/auth
+[PASS] 35. cookie Max-Age is 14 days
+[PASS] 36. insecure cookie is detected as missing flags
+[PASS] 37. token_ref is hash8 prefix
+[PASS] 38. token_ref never carries the full digest
+[PASS] 39. grace decision only applies to used tokens
 [PASS] 40. used token, successor unused, 3s ago -> concurrent
 [PASS] 41. used token, successor unused, exactly 10s -> concurrent
 [PASS] 42. used token, successor unused, 10.5s ago -> replay

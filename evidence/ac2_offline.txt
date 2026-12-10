@@ -1,3 +1,15 @@
-﻿[PASS] session revoked: refresh_reuse_detected
+﻿[PASS] concurrent requests returned 200: 8/8
+[PASS] distinct user-agents across 8 responses: 8
+[PASS] distinct token pairs across 8 responses: 1
+[PASS] body carries access token but no refresh token
+[PASS] persisted successors: 1 (expected 1)
+[PASS] concurrent duplicate did not revoke the family
+[PASS] replay before successor use: 200
+[PASS] replay before use returns the same token pair
+[PASS] successor first use: 200 (expected 200)
+[PASS] successor used_at visible through parent_id
+[PASS] replay after successor use: 401 refresh_reuse_detected
+[PASS] family revoked: 3/3
+[PASS] session revoked: refresh_reuse_detected
 [PASS] token plaintext in auth_events: 0 (expected 0)
 RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401

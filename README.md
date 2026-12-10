@@ -1,6 +1,6 @@
 # IAM 刷新令牌轮换、重放检测与会话表
 
-> 无依赖自包含复现入口：`python single_file/refresh_rotation.py`（纯标准库，单文件、零第三方依赖，覆盖 AC1/AC2/AC3/AC4，末行 `RESULT: PASS ac=1,2,3,4`；AC2 用文件内的内存宽限存储复现）。
+> 无依赖自包含复现入口：`python single_file/refresh_rotation.py`（纯标准库，单文件、零第三方依赖，覆盖 AC1/AC2/AC3/AC4，末行 `RESULT: PASS ac=1,2,3,4`；AC2 用文件内的内存宽限存储复现，含 8 线程并发用例）。
 
 会员空间平台的身份底座：一次登录对应一条会话（`auth_sessions`），会话下挂一条刷新令牌家族（`refresh_tokens`）。
 刷新接口每次把刷新令牌换新（一次性使用）；旧令牌被重放时立刻吊销整个家族与会话，并记审计事件。
@@ -38,7 +38,7 @@ scripts/demo_flow.py        端到端演示（无环境变量时自动用临时 
 scripts/selfcheck.py            一键自检：pytest + 离线自检 + 离线 AC2 + demo + 环境自检
 scripts/check_body_snippets.py  校验交付正文代码块是否为仓库连续行原文
 tests/                      pytest，按 AC 编号组织
-single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/rotate/grace/replay 四段 + 内存宽限存储；AC1/AC2/AC3/AC4 一次跑完）
+single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/rotate/grace/replay 四段 + 带锁内存宽限存储 + 8 线程并发用例；AC1/AC2/AC3/AC4 一次跑完）
 ```
 
 ## 数据模型
@@ -135,11 +135,11 @@ python single_file/refresh_rotation.py
 # RESULT: PASS ac=1,2,3,4（无依赖，先跑这一条；AC2 由文件内的内存宽限存储复现）
 pip install -r requirements.txt
 python -m pytest -q
-# 裸跑：50 passed, 3 skipped（3 条 PG 专用），EXIT 0；接 PG+Redis 后 53 passed
+# 裸跑：51 passed, 3 skipped（3 条 PG 专用），EXIT 0；接 PG+Redis 后 54 passed
 python scripts/ac2_offline.py
 # RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
 python scripts/verify_offline.py
-# RESULT: PASS (44/44 checks)
+# RESULT: PASS (46/46 checks)
 python scripts/env_only_check.py
 # RESULT: PASS env_only=1 hardcoded=0
 python scripts/selfcheck.py
@@ -170,9 +170,9 @@ python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 50 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 51 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 53 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 54 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK

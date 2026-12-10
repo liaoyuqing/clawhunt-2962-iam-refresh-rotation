@@ -5,10 +5,11 @@
 AC3（库里只有 SHA-256 摘要）、AC4（Set-Cookie 四属性），末行 RESULT: PASS ac=1,2,3,4。
 宽限存储是进程内 dict + TTL，等价于线上 IAM_GRACE_BACKEND=memory 的单实例部署。
 """
-import hashlib, json, secrets, sqlite3, time, uuid
+import hashlib, json, secrets, sqlite3, threading, time, uuid
 from datetime import datetime, timedelta, timezone
 
 GRACE, RT_TTL, SESSION_TTL = 10.0, timedelta(days=14), timedelta(days=30)
+CONCURRENCY = 8
 SCHEMA = """
 create table sessions (id text primary key, ip text, user_agent text, created_at text,
   expires_at text, revoked_at text, revoke_reason text);
@@ -27,23 +28,46 @@ def new_token(): return secrets.token_urlsafe(32)  # 256 bit, 43 chars, not JWT
 
 
 class GraceStore:
-    """10 秒并发宽限存储：一个旧令牌只暂存一组结果，TTL 与窗口同宽。"""
+    """10 秒并发宽限存储：一个旧令牌只暂存一组结果，TTL 与窗口同宽。
+
+    put/get 都在同一把锁内完成，读到的要么是完整结果要么是 None，不存在半写状态。
+    wait() 是并发分支必须走的那条路：抢到轮换权的一方还没写结果时，后来者等在条件变量上，
+    直到结果落库或等待上限耗尽，绝不把「结果还没写」当成重放。
+    """
 
     def __init__(self, ttl=GRACE):
         self.ttl, self.items = ttl, {}
+        self._lock = threading.Lock()
+        self._ready = threading.Condition(self._lock)
 
     def put(self, key, result, now=None):
-        self.items[key] = ((now or utcnow()).timestamp() + self.ttl, result)
+        with self._ready:
+            self.items[key] = ((now or utcnow()).timestamp() + self.ttl, result)
+            self._ready.notify_all()
 
     def get(self, key, now=None):
-        item = self.items.get(key)
-        if item is None or item[0] < (now or utcnow()).timestamp():
-            return None
-        return item[1]
+        with self._lock:
+            item = self.items.get(key)
+            if item is None or item[0] < (now or utcnow()).timestamp():
+                return None
+            return item[1]
+
+    def wait(self, key, timeout=GRACE, now=None):
+        """等首请求把结果写进来；命中即返回，超时才返回 None。"""
+        deadline = time.monotonic() + timeout
+        with self._ready:
+            while True:
+                item = self.items.get(key)
+                if item is not None and item[0] >= (now or utcnow()).timestamp():
+                    return item[1]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._ready.wait(min(remaining, 0.04))
 
 
 def connect():
-    conn = sqlite3.connect(":memory:")
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     return conn
@@ -74,61 +98,81 @@ def replay(conn, row, now, reason):
             "cookies": {}}
 
 
-def rotate(conn, grace, raw, ua, *, now=None):
-    """先判两类过期，再条件 UPDATE 抢占；已用过按宽限/重放分流。ua 不参与判定。"""
+def rotate(conn, grace, raw, ua, *, now=None, db_lock=None, claim_delay=0.0):
+    """先判两类过期，再条件 UPDATE 抢占；已用过按宽限/重放分流。ua 不参与判定。
+
+    db_lock 是生产里数据库行锁的替身：读行、条件 UPDATE、插入继任行都在同一把锁内完成，
+    保证同一枚令牌只有一个赢家。claim_delay 故意把「已抢占、宽限结果尚未落库」的窗口拉长，
+    供并发用例验证后来者走的是等待而不是重放。
+    """
+    lock = db_lock or threading.Lock()
     now = now or utcnow()
     digest = hash_token(raw)
-    row = conn.execute("select * from refresh_tokens where token_hash=?", (digest,)).fetchone()
-    if row is None:
-        return {"status": 401, "body": {"error": "refresh_token_unknown"}, "cookies": {}}
-    if parse(row["expires_at"]) <= now:  # 1) 刷新令牌自身过期：只吊销这一枚
-        conn.execute("update refresh_tokens set revoked_at=coalesce(revoked_at,?) where id=?",
-                     (iso(now), row["id"]))
-        conn.execute("insert into auth_events(event_type, detail) values (?,?)",
-                     ("refresh_token_expired", "refresh_token_expired:" + row["token_hash"][:8]))
-        return {"status": 401, "body": {"error": "TOKEN_EXPIRED", "token_revoked": True},
-                "cookies": {}}
-    ses = conn.execute("select * from sessions where id=?", (row["session_id"],)).fetchone()
-    if ses is None or ses["revoked_at"] or parse(ses["expires_at"]) <= now:
-        # 2) 会话到达 30 天硬顶：吊销会话，要求重新登录
-        conn.execute("update refresh_tokens set revoked_at=coalesce(revoked_at,?) where family_id=?",
-                     (iso(now), row["family_id"]))
-        conn.execute("update sessions set revoked_at=coalesce(revoked_at,?), revoke_reason=?"
-                     " where id=?", (iso(now), "session_expired", row["session_id"]))
-        conn.execute("insert into auth_events(event_type, detail) values (?,?)",
-                     ("session_expired", "absolute_30d_cap:" + row["token_hash"][:8]))
-        return {"status": 401, "body": {"error": "SESSION_EXPIRED", "session_revoked": True},
-                "cookies": {}}
-    if row["used_at"] is None:  # 4) 从未使用：正常轮换
-        new_id, new_raw = str(uuid.uuid4()), new_token()
-        claimed = conn.execute(
-            "update refresh_tokens set used_at=?, rotated_at=?"
-            " where id=? and used_at is null and expires_at>?",
-            (iso(now), iso(now), row["id"], iso(now))).rowcount
-        if claimed == 1:
-            new_exp = min(now + RT_TTL, parse(ses["expires_at"]))
-            conn.execute("insert into refresh_tokens(id, session_id, token_hash, family_id,"
-                         " parent_id, issued_at, expires_at) values (?,?,?,?,?,?,?)",
-                         (new_id, row["session_id"], hash_token(new_raw), row["family_id"],
-                          row["id"], iso(now), iso(new_exp)))
-            access = "at_" + new_token()
-            result = {"status": 200, "cookies": {"refresh_token": new_raw},
-                      "body": {"access_token": access, "token_type": "Bearer", "expires_in": 900}}
-            grace.put(digest, result, now)
-            return result
+    pending = None
+    with lock:
         row = conn.execute("select * from refresh_tokens where token_hash=?", (digest,)).fetchone()
-        if row["used_at"] is None:
-            return replay(conn, row, now, "claim_lost")
-    used = parse(row["used_at"])
-    child = conn.execute("select used_at from refresh_tokens where parent_id=? limit 1",
-                         (row["id"],)).fetchone()
-    succ_used = child is not None and child["used_at"] is not None
-    delta = (now - used).total_seconds() if used else -1
-    if succ_used:  # 2) 继任已被使用：窗口内也立即算重放
-        return replay(conn, row, now, "replay_after_successor_used")
-    if not 0 <= delta <= GRACE:  # 3) 超出 10 秒窗口：重放
-        return replay(conn, row, now, "replay_after_grace_window")
-    cached = grace.get(digest, now)  # 1) 继任未用且窗口内：并发，复用同一组结果
+        if row is None:
+            return {"status": 401, "body": {"error": "refresh_token_unknown"}, "cookies": {}}
+        if parse(row["expires_at"]) <= now:  # 1) 刷新令牌自身过期：只吊销这一枚
+            conn.execute("update refresh_tokens set revoked_at=coalesce(revoked_at,?) where id=?",
+                         (iso(now), row["id"]))
+            conn.execute("insert into auth_events(event_type, detail) values (?,?)",
+                         ("refresh_token_expired", "refresh_token_expired:" + row["token_hash"][:8]))
+            return {"status": 401, "body": {"error": "TOKEN_EXPIRED", "token_revoked": True},
+                    "cookies": {}}
+        ses = conn.execute("select * from sessions where id=?", (row["session_id"],)).fetchone()
+        if ses is None or ses["revoked_at"] or parse(ses["expires_at"]) <= now:
+            # 2) 会话到达 30 天硬顶：吊销会话，要求重新登录
+            conn.execute("update refresh_tokens set revoked_at=coalesce(revoked_at,?) where family_id=?",
+                         (iso(now), row["family_id"]))
+            conn.execute("update sessions set revoked_at=coalesce(revoked_at,?), revoke_reason=?"
+                         " where id=?", (iso(now), "session_expired", row["session_id"]))
+            conn.execute("insert into auth_events(event_type, detail) values (?,?)",
+                         ("session_expired", "absolute_30d_cap:" + row["token_hash"][:8]))
+            return {"status": 401, "body": {"error": "SESSION_EXPIRED", "session_revoked": True},
+                    "cookies": {}}
+        if row["used_at"] is None:  # 4) 从未使用：正常轮换
+            new_id, new_raw = str(uuid.uuid4()), new_token()
+            claimed = conn.execute(
+                "update refresh_tokens set used_at=?, rotated_at=?"
+                " where id=? and used_at is null and expires_at>?",
+                (iso(now), iso(now), row["id"], iso(now))).rowcount
+            if claimed == 1:
+                new_exp = min(now + RT_TTL, parse(ses["expires_at"]))
+                conn.execute("insert into refresh_tokens(id, session_id, token_hash, family_id,"
+                             " parent_id, issued_at, expires_at) values (?,?,?,?,?,?,?)",
+                             (new_id, row["session_id"], hash_token(new_raw), row["family_id"],
+                              row["id"], iso(now), iso(new_exp)))
+                access = "at_" + new_token()
+                pending = {"status": 200, "cookies": {"refresh_token": new_raw},
+                           "body": {"access_token": access, "token_type": "Bearer",
+                                    "expires_in": 900}}
+            else:
+                row = conn.execute("select * from refresh_tokens where token_hash=?",
+                                   (digest,)).fetchone()
+                if row["used_at"] is None:
+                    return replay(conn, row, now, "claim_lost")
+        if pending is None:
+            used = parse(row["used_at"])
+            child = conn.execute("select used_at from refresh_tokens where parent_id=? limit 1",
+                                 (row["id"],)).fetchone()
+            succ_used = child is not None and child["used_at"] is not None
+            delta = (now - used).total_seconds() if used else -1
+            if succ_used:  # 2) 继任已被使用：窗口内也立即算重放
+                return replay(conn, row, now, "replay_after_successor_used")
+            if not 0 <= delta <= GRACE:  # 3) 超出 10 秒窗口：重放
+                return replay(conn, row, now, "replay_after_grace_window")
+    if pending is not None:
+        # 赢家先把结果写进宽限存储再返回；claim_delay 拉长「已抢占未落库」的窗口供用例验证。
+        if claim_delay:
+            time.sleep(claim_delay)
+        grace.put(digest, pending, now)
+        return pending
+    # 1) 继任未用且窗口内：并发分支。先看缓存；未命中说明赢家已抢占但结果还没落库，
+    #    此时必须等它写完（上限与 10 秒窗口同宽），绝不把「结果还没写」当重放。
+    cached = grace.get(digest, now)
+    if cached is None:
+        cached = grace.wait(digest, GRACE, now)
     if cached is not None:
         return cached
     return replay(conn, row, now, "grace_record_missing")
@@ -189,6 +233,42 @@ def main():
     rows3 = c3.execute("select count(*) from refresh_tokens").fetchone()[0]
     assert first3["status"] == dup3["status"] == 200 and same and access_only and rows3 == 2
     print("AC2 same_tokens=True tokens_issued=1 body_access_only=True PASS")
+
+    # AC2-concurrent：8 线程同时提交同一枚令牌，全部 200 且拿到逐字节相同的一组令牌。
+    # claim_delay=0.05 把「已抢占、结果尚未落库」的窗口放大，验证后来者走等待而不是重放。
+    c4, g4, lock4 = connect(), GraceStore(), threading.Lock()
+    _, raw4 = mint(c4, ip, ua)
+    t3 = utcnow()
+    barrier = threading.Barrier(CONCURRENCY)
+    out4, err4 = [], []
+
+    def submit() -> None:
+        try:
+            barrier.wait(timeout=15)
+            out4.append(rotate(c4, g4, raw4, ua, now=t3, db_lock=lock4, claim_delay=0.05))
+        except BaseException as exc:  # 线程里的异常必须带回主线程，否则会被静默吞掉
+            err4.append(exc)
+
+    threads = [threading.Thread(target=submit) for _ in range(CONCURRENCY)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not err4, err4
+    assert len(out4) == CONCURRENCY, len(out4)
+    statuses = {r["status"] for r in out4}
+    access = {r["body"]["access_token"] for r in out4}
+    refresh = {r["cookies"]["refresh_token"] for r in out4}
+    rows4 = c4.execute("select count(*) from refresh_tokens").fetchone()[0]
+    revoked4 = c4.execute(
+        "select count(*) from refresh_tokens where revoked_at is not null").fetchone()[0]
+    assert statuses == {200}, statuses
+    assert len(access) == 1, access
+    assert len(refresh) == 1, refresh
+    assert rows4 == 2, rows4  # 只多一枚继任令牌
+    assert revoked4 == 0, revoked4  # 并发不得吊销任何行
+    print(f"AC2-concurrent threads={CONCURRENCY} all_200=True same_tokens=True "
+          f"family_rows=2 revoked=0 PASS")
 
     # AC3：库里只有 SHA-256 摘要
     dump = "\n".join(c3.iterdump())
