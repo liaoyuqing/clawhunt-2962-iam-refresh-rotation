@@ -112,12 +112,11 @@ def test_grace_after_window_is_replay(client, db, monkeypatch):
 
 
 def test_claim_rejects_expired_row(client, db):
-    """过期行过期后 claim 的条件 UPDATE 必须 rowcount=0，接口 401 且全家吊销。"""
+    """过期行 claim 的条件 UPDATE 必须 rowcount=0，接口 401 TOKEN_EXPIRED。"""
     issued = login(client)
     row = db.scalar(
         select(RefreshToken).where(RefreshToken.token_hash == hash_token(issued.refresh_token))
     )
-    family_id = row.family_id
     row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
     db.commit()
 
@@ -127,14 +126,14 @@ def test_claim_rejects_expired_row(client, db):
     rejected = refresh(client, issued.refresh_token)
     assert rejected.status_code == 401, rejected.text
     body = rejected.json()
-    assert body["error"] == "session_expired"
-    assert body["family_revoked"] is True
+    assert body["error"] == "TOKEN_EXPIRED"
+    assert body["token_revoked"] is True
 
     db.expire_all()
-    family = list(db.scalars(select(RefreshToken).where(RefreshToken.family_id == family_id)))
-    assert family and all(item.revoked_at is not None for item in family)
+    old = db.get(RefreshToken, row.id)
+    assert old.revoked_at is not None
     session_row = db.get(AuthSession, issued.session_id)
-    assert session_row.revoked_at is not None
+    assert session_row.revoked_at is None
 
 
 def test_claim_expired_row_is_not_marked_used(client, db):

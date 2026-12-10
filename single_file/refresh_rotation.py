@@ -1,150 +1,121 @@
 #!/usr/bin/env python3
-"""无依赖自包含复现：mint -> rotate -> grace -> replay（仅标准库）。
-
-运行：python single_file/refresh_rotation.py
-末行固定：RESULT: PASS ac=4
-"""
-from __future__ import annotations
-
-import hashlib
-import secrets
-import sqlite3
-import time
-import uuid
+"""自包含复现：mint -> rotate -> grace -> replay，仅标准库。末行 RESULT: PASS ac=4。"""
+import hashlib, json, re, secrets, sqlite3, time, uuid
 from datetime import datetime, timedelta, timezone
 
-GRACE_SECONDS = 10.0
+GRACE, RT_TTL, SESSION_TTL = 10.0, timedelta(days=14), timedelta(days=30)
 SCHEMA = """
-create table sessions (id text primary key, client_fp text, revoked_at text, revoke_reason text);
-create table refresh_tokens (
-  id text primary key, session_id text not null, token_hash text not null unique,
-  family_id text not null, parent_id text, used_at text, rotated_at text,
-  claim_fp text, revoked_at text
-);
+create table sessions (id text primary key, client_fp text, created_at text,
+  expires_at text, revoked_at text, revoke_reason text);
+create table refresh_tokens (id text primary key, session_id text, token_hash text unique,
+  family_id text, parent_id text, issued_at text, expires_at text, used_at text,
+  rotated_at text, claim_fp text, revoked_at text);
 create table auth_events (id integer primary key autoincrement, event_type text, detail text);
 """
 
 
-def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+def utcnow(): return datetime.now(timezone.utc)
+def iso(v): return v.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+def parse(v): return datetime.fromisoformat(v) if v else None
+def hash_token(raw): return hashlib.sha256(raw.encode()).hexdigest()
+def new_token(): return secrets.token_urlsafe(32)  # 256 bit, 43 chars, not JWT
 
 
-def iso(value: datetime) -> str:
-    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+def client_fp(ip, ua):
+    """IP 与 UA 各自 SHA-256 前 16 位，再组合二次哈希前 32 位。"""
+    ip_h, ua_h = hashlib.sha256(ip.encode()).hexdigest()[:16], hashlib.sha256(ua.encode()).hexdigest()[:16]
+    return hashlib.sha256(f"{ip_h}|{ua_h}".encode()).hexdigest()[:32]
 
 
-def parse(value: str | None) -> datetime | None:
-    return datetime.fromisoformat(value) if value else None
-
-
-def hash_token(raw: str) -> str:
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def new_token() -> str:
-    return secrets.token_urlsafe(32)  # 256 bit, 43 chars, not a JWT
-
-
-def client_fingerprint(ip: str, user_agent: str) -> str:
-    """服务端派生：IP 与 UA 各自 SHA-256 前 16 位，再组合后二次哈希前 32 位。"""
-    ip_hash = hashlib.sha256(ip.encode("utf-8")).hexdigest()[:16]
-    ua_hash = hashlib.sha256(user_agent.encode("utf-8")).hexdigest()[:16]
-    return hashlib.sha256(f"{ip_hash}|{ua_hash}".encode("utf-8")).hexdigest()[:32]
-
-
-def connect() -> sqlite3.Connection:
+def connect():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     return conn
 
 
-def mint(conn: sqlite3.Connection, ip: str, user_agent: str) -> tuple[str, str]:
-    """登录对接点：建会话并签发第一枚刷新令牌；库里只写哈希。"""
-    session_id, token_id = str(uuid.uuid4()), str(uuid.uuid4())
-    family_id, raw = str(uuid.uuid4()), new_token()
-    conn.execute(
-        "insert into sessions(id, client_fp) values (?, ?)",
-        (session_id, client_fingerprint(ip, user_agent)),
-    )
-    conn.execute(
-        "insert into refresh_tokens(id, session_id, token_hash, family_id) values (?, ?, ?, ?)",
-        (token_id, session_id, hash_token(raw), family_id),
-    )
-    return session_id, raw
-
-
-def replay(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime, reason: str) -> dict:
-    """重放：吊销整条 family 与会话，写审计事件，返回 401。"""
-    conn.execute(
-        "update refresh_tokens set revoked_at = coalesce(revoked_at, ?) where family_id = ?",
-        (iso(now), row["family_id"]),
-    )
-    conn.execute(
-        "update sessions set revoked_at = ?, revoke_reason = ? where id = ?",
-        (iso(now), "refresh_reuse_detected", row["session_id"]),
-    )
-    conn.execute(
-        "insert into auth_events(event_type, detail) values (?, ?)",
-        ("refresh_reuse_detected", reason + ":" + row["token_hash"][:8]),
-    )
-    return {"status": 401, "error": "refresh_reuse_detected", "family_revoked": True}
-
-
-def rotate(
-    conn: sqlite3.Connection,
-    store: dict,
-    raw: str,
-    ip: str,
-    user_agent: str,
-    *,
-    now: datetime | None = None,
-) -> dict:
-    """刷新：条件 UPDATE 抢占；已用过则按四个服务端条件判宽限或重放。"""
+def mint(conn, ip, ua, *, now=None):
+    """会话 30 天硬顶；首枚刷新令牌 14 天，取两者较早者。"""
     now = now or utcnow()
-    digest = hash_token(raw)
-    fp = client_fingerprint(ip, user_agent)
-    row = conn.execute("select * from refresh_tokens where token_hash = ?", (digest,)).fetchone()
-    if row is None:
-        return {"status": 401, "error": "refresh_token_unknown"}
+    sid, tid, fid, raw = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4()), new_token()
+    sexp = now + SESSION_TTL
+    conn.execute("insert into sessions(id, client_fp, created_at, expires_at) values (?,?,?,?)",
+                 (sid, client_fp(ip, ua), iso(now), iso(sexp)))
+    conn.execute("insert into refresh_tokens(id, session_id, token_hash, family_id, issued_at,"
+                 " expires_at) values (?,?,?,?,?,?)",
+                 (tid, sid, hash_token(raw), fid, iso(now), iso(min(now + RT_TTL, sexp))))
+    return sid, raw
 
+
+def replay(conn, row, now, reason):
+    """重放：吊销整条 family 与会话，写审计事件，body 无令牌。"""
+    conn.execute("update refresh_tokens set revoked_at=coalesce(revoked_at,?) where family_id=?",
+                 (iso(now), row["family_id"]))
+    conn.execute("update sessions set revoked_at=?, revoke_reason=? where id=?",
+                 (iso(now), "refresh_reuse_detected", row["session_id"]))
+    conn.execute("insert into auth_events(event_type, detail) values (?,?)",
+                 ("refresh_reuse_detected", reason + ":" + row["token_hash"][:8]))
+    return {"status": 401, "body": {"error": "refresh_reuse_detected", "family_revoked": True},
+            "cookies": {}}
+
+
+def rotate(conn, store, raw, ip, ua, *, now=None):
+    """先判两类过期，再条件 UPDATE 抢占；已用过按宽限/重放分流。"""
+    now = now or utcnow()
+    digest, fp = hash_token(raw), client_fp(ip, ua)
+    row = conn.execute("select * from refresh_tokens where token_hash=?", (digest,)).fetchone()
+    if row is None:
+        return {"status": 401, "body": {"error": "refresh_token_unknown"}, "cookies": {}}
+    if parse(row["expires_at"]) <= now:  # 1) 刷新令牌自身过期：只吊销这一枚
+        conn.execute("update refresh_tokens set revoked_at=coalesce(revoked_at,?) where id=?",
+                     (iso(now), row["id"]))
+        conn.execute("insert into auth_events(event_type, detail) values (?,?)",
+                     ("refresh_token_expired", "refresh_token_expired:" + row["token_hash"][:8]))
+        return {"status": 401, "body": {"error": "TOKEN_EXPIRED", "token_revoked": True},
+                "cookies": {}}
+    ses = conn.execute("select * from sessions where id=?", (row["session_id"],)).fetchone()
+    if ses is None or ses["revoked_at"] or parse(ses["expires_at"]) <= now:
+        # 2) 会话到达 30 天硬顶：吊销会话，要求重新登录
+        conn.execute("update refresh_tokens set revoked_at=coalesce(revoked_at,?) where family_id=?",
+                     (iso(now), row["family_id"]))
+        conn.execute("update sessions set revoked_at=coalesce(revoked_at,?), revoke_reason=?"
+                     " where id=?", (iso(now), "session_expired", row["session_id"]))
+        conn.execute("insert into auth_events(event_type, detail) values (?,?)",
+                     ("session_expired", "absolute_30d_cap:" + row["token_hash"][:8]))
+        return {"status": 401, "body": {"error": "SESSION_EXPIRED", "session_revoked": True},
+                "cookies": {}}
     if row["used_at"] is None:
         new_id, new_raw = str(uuid.uuid4()), new_token()
         claimed = conn.execute(
-            "update refresh_tokens set used_at = ?, rotated_at = ?, claim_fp = ?"
-            " where id = ? and used_at is null",
-            (iso(now), iso(now), fp, row["id"]),
-        ).rowcount
+            "update refresh_tokens set used_at=?, rotated_at=?, claim_fp=?"
+            " where id=? and used_at is null and expires_at>?",
+            (iso(now), iso(now), fp, row["id"], iso(now))).rowcount
         if claimed == 1:
-            conn.execute(
-                "insert into refresh_tokens(id, session_id, token_hash, family_id, parent_id)"
-                " values (?, ?, ?, ?, ?)",
-                (new_id, row["session_id"], hash_token(new_raw), row["family_id"], row["id"]),
-            )
-            body = {
-                "status": 200,
-                "access_token": "at_" + new_token(),
-                "refresh_token": new_raw,
-                "session_id": row["session_id"],
-            }
-            store[digest] = (time.monotonic() + GRACE_SECONDS, body)
-            return body
-        row = conn.execute("select * from refresh_tokens where token_hash = ?", (digest,)).fetchone()
+            new_exp = min(now + RT_TTL, parse(ses["expires_at"]))
+            conn.execute("insert into refresh_tokens(id, session_id, token_hash, family_id,"
+                         " parent_id, issued_at, expires_at) values (?,?,?,?,?,?,?)",
+                         (new_id, row["session_id"], hash_token(new_raw), row["family_id"],
+                          row["id"], iso(now), iso(new_exp)))
+            meta = {"rotated": True, "expires_at": iso(new_exp),
+                    "session_expires_at": ses["expires_at"], "family_id": row["family_id"]}
+            result = {"status": 200, "cookies": {"access_token": "at_" + new_token(),
+                                                 "refresh_token": new_raw}, "body": meta}
+            store[digest] = (time.monotonic() + GRACE, result)
+            return result
+        row = conn.execute("select * from refresh_tokens where token_hash=?", (digest,)).fetchone()
         if row["used_at"] is None:
             return replay(conn, row, now, "claim_lost")
-
-    used_at = parse(row["used_at"])
-    child = conn.execute(
-        "select used_at from refresh_tokens where parent_id = ? limit 1", (row["id"],)
-    ).fetchone()
-    successor_used = child is not None and child["used_at"] is not None
+    used = parse(row["used_at"])
+    child = conn.execute("select used_at from refresh_tokens where parent_id=? limit 1",
+                         (row["id"],)).fetchone()
+    succ_used = child is not None and child["used_at"] is not None
     same_client = bool(row["claim_fp"]) and row["claim_fp"] == fp
-    delta = (now - used_at).total_seconds() if used_at else -1
-    if successor_used:
+    delta = (now - used).total_seconds() if used else -1
+    if succ_used:
         return replay(conn, row, now, "replay_after_successor_used")
     if not same_client:
         return replay(conn, row, now, "client_fingerprint_mismatch")
-    if not 0 <= delta <= GRACE_SECONDS:
+    if not 0 <= delta <= GRACE:
         return replay(conn, row, now, "replay_after_grace_window")
     cached = store.get(digest)
     if cached is not None and cached[0] >= time.monotonic():
@@ -152,47 +123,40 @@ def rotate(
     return replay(conn, row, now, "grace_record_missing")
 
 
-def cookie_header(raw: str) -> str:
-    return (
-        f"rt={raw}; Path=/api/iam/auth; Max-Age=1209600; "
-        "HttpOnly; Secure; SameSite=Strict"
-    )
+def cookie_header(raw):
+    return (f"rt={raw}; Path=/api/iam/auth; Max-Age=1209600; "
+            "HttpOnly; Secure; SameSite=Strict")
 
 
-def main() -> int:
+def main():
     ip, ua = "demo-client", "single-file/1.0"
-
-    # AC1：已用过的 refresh 在窗口外重放 -> 401 + family/session 吊销
     c1 = connect()
     _, raw1 = mint(c1, ip, ua)
     t0 = utcnow()
     assert rotate(c1, {}, raw1, ip, ua, now=t0)["status"] == 200
     r1 = rotate(c1, {}, raw1, ip, ua, now=t0 + timedelta(seconds=11))
     revoked = c1.execute("select count(*) from refresh_tokens where revoked_at is not null").fetchone()[0]
-    assert r1["status"] == 401 and r1["family_revoked"] and revoked == 2
+    assert r1["status"] == 401 and r1["body"]["family_revoked"] and revoked == 2
     print("AC1 replay 401 family_revoked=True session_revoked=True PASS")
 
-    # AC2：同令牌、同客户端指纹、继任未用、窗口内重试 -> 返回同一组新令牌
     c2, store = connect(), {}
     _, raw2 = mint(c2, ip, ua)
     t1 = utcnow()
     first = rotate(c2, store, raw2, ip, ua, now=t1)
     dup = rotate(c2, store, raw2, ip, ua, now=t1 + timedelta(seconds=1))
-    same = (first["access_token"], first["refresh_token"]) == (dup["access_token"], dup["refresh_token"])
-    assert first["status"] == dup["status"] == 200 and same
-    print("AC2 grace same_tokens=True header_free=True PASS")
+    same = first["cookies"] == dup["cookies"]
+    body_text = json.dumps(first["body"])
+    no_token = not any(t in body_text for t in first["cookies"].values())
+    no_token = no_token and not re.search(r"[A-Za-z0-9_-]{43}", body_text)
+    assert first["status"] == dup["status"] == 200 and same and no_token
+    print(f"AC2 grace same_tokens=True header_free=True body_has_token={not no_token} PASS")
 
-    # AC3：库内只有 SHA-256，没有刷新令牌原文
     dump = "\n".join(c2.iterdump())
     assert raw2 not in dump and hash_token(raw2) in dump
     print("AC3 hash_only raw_present=False sha256_match=True PASS")
-
-    # AC4：Set-Cookie 属性（纯数据复算，与 HTTP 层相同）
-    header = cookie_header(first["refresh_token"])
-    cookie_ok = all(flag in header for flag in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/api/iam/auth"))
-    assert cookie_ok
+    header = cookie_header(first["cookies"]["refresh_token"])
+    assert all(flag in header for flag in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/api/iam/auth"))
     print("AC4 cookie HttpOnly=True Secure=True SameSite=Strict Path=/api/iam/auth PASS")
-
     print("RESULT: PASS ac=4")
     return 0
 

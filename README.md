@@ -43,8 +43,8 @@ single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/r
 
 | 表 | 关键列 | 说明 |
 | --- | --- | --- |
-| `auth_sessions` | `id`(=sid)、`org_id`、`user_id`、`device_label`、`ip`(掩码)、`client_fp`、`user_agent`、`amr`、`created_at`、`last_seen_at`、`expires_at`、`revoked_at`、`revoke_reason` | 一条登录一条会话；`id` 即访问令牌里的 `sid`；`ip` 只存 `203.0.113.0/24` 或 IPv6 `/48` 前缀，原文不落库 |
-| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`rotated_at`、`claim_fp`、`issued_at`、`expires_at`、`used_at`、`revoked_at` | 只存摘要；继任行用 `parent_id` 指向旧行；`claim_fp` 是首次轮换时的客户端指纹（服务端由 IP/UA 派生，不存 IP/UA 原文）；「继任是否已用」运行期按 `parent_id` 派生 |
+| `auth_sessions` | `id`(=sid)、`org_id`、`user_id`、`device_label`、`ip`(掩码)、`client_fp`、`user_agent`、`amr`、`created_at`、`last_seen_at`、`expires_at`(=created_at+30d)、`revoked_at`、`revoke_reason` | 一条登录一条会话；`id` 即访问令牌里的 `sid`；`expires_at` 登录时一次写定，刷新不延长；`ip` 只存 `203.0.113.0/24` 或 IPv6 `/48` 前缀，原文不落库 |
+| `refresh_tokens` | `id`、`session_id`、`token_hash`(SHA-256 hex)、`family_id`、`parent_id`、`rotated_at`、`claim_fp`、`issued_at`、`expires_at`、`used_at`、`revoked_at` | 只存摘要；继任行用 `parent_id` 指向旧行；`expires_at` 每次轮换取 `min(now+14d, session.expires_at)`；`claim_fp` 是首次轮换时的客户端指纹（服务端由 IP/UA 派生，不存 IP/UA 原文）；「继任是否已用」运行期按 `parent_id` 派生 |
 | `auth_events` | `event_type`、`session_id`、`family_id`、`detail`(JSONB)、`created_at` | 审计流水；`detail` 里只放 id、`token_ref`（`hash8:<摘要前 8 位>`）、`reason`，不落 IP/UA 原文 |
 
 三张表都带 `id`(UUID) / `org_id` / `created_at` / `updated_at` / `deleted_at`（`auth_events` 为事件表，按约定保留 `org_id`/`created_at`/`updated_at`）。
@@ -56,18 +56,24 @@ single_file/refresh_rotation.py 无依赖自包含复现（纯标准库，mint/r
 ```
 登录（登录工单校验通过后调用 app.service.issue_session；本仓库不提供登录端点）
   |
-  +--> auth_sessions 一行 (id = sid, created_at = T0)
-  +--> refresh_tokens 一行 (token_hash = sha256(R0), family_id = F, parent_id = NULL)
+  +--> auth_sessions 一行 (id = sid, created_at = T0, expires_at = T0 + 30d)
+  +--> refresh_tokens 一行 (token_hash = sha256(R0), family_id = F, parent_id = NULL,
+  |                         expires_at = min(now+14d, session.expires_at))
   +--> Set-Cookie: rt=R0 (HttpOnly; Secure; SameSite=Strict; Path=/api/iam/auth)
-       body: { ok: true }（不含任何令牌字段；access 15min 只走 Cookie）
+       body: { rotated, expires_at, session_expires_at, family_id }（不含任何令牌字段）
 
 POST /api/iam/auth/refresh  (Cookie: rt=R0；客户端指纹由服务端从连接 IP 与 UA 派生)
   |
+  +-- 先判两类过期：
+  |     R0.expires_at <= now        -> 401 TOKEN_EXPIRED，只吊销 R0
+  |     now >= session.expires_at   -> 401 SESSION_EXPIRED，吊销会话与整条 family
+  |
   +-- R0.used_at IS NULL ----> UPDATE ... SET used_at=now, rotated_at=now, claim_fp=:client_fp
-  |                            WHERE id=R0.id AND used_at IS NULL  (RETURNING id 有行才算抢到)
-  |                            +--> 新 R1 入库 (parent_id = R0.id, expires_at = min(now+14d, T0+30d))
-  |                            +--> 新 access Cookie + 新 refresh Cookie R1（body 仍只有 ok/rotated）
-  |                            +--> Redis 暂存这组结果 10 秒 (key = grace:<sha256(R0)>)
+  |                            WHERE id=R0.id AND used_at IS NULL AND expires_at > now
+  |                            +--> 新 R1 入库 (parent_id=R0.id,
+  |                                 expires_at = min(now+14d, session.expires_at))
+  |                            +--> 新 access Cookie + 新 refresh Cookie R1
+  |                            +--> body 只回元数据；Redis 暂存令牌组 10 秒
   |
   +-- R0.used_at 非空 ----> 三态判定：
        |   R1 未用过 (parent_id=R0.id -> used_at IS NULL) 且 0 <= now - used_at <= 10s
@@ -81,13 +87,13 @@ POST /api/iam/auth/refresh  (Cookie: rt=R0；客户端指纹由服务端从连�
             +--> auth_sessions.revoked_at 置位, revoke_reason = refresh_reuse_detected
             +--> auth_events 记一条 refresh_reuse_detected（detail 只有 hash8 引用）
 
-T0 + 30 天 ----> 会话硬顶：任何刷新都 401 session_expired，并吊销会话
+T0 + 30 天 ----> 会话硬顶：任何刷新都 401 SESSION_EXPIRED，并吊销会话，要求重新登录
 ```
 
 生命周期参数（都可环境变量覆盖）：访问令牌 15 分钟、刷新令牌 14 天滑动、会话绝对上限 30 天、并发宽限 10 秒。
-每次刷新成功都写 `last_seen_at = now`，并令 `expires_at = min(last_seen_at + 14d, created_at + 30d)`：
-滑动窗口跟着活动时间走，硬顶由 `created_at` 固定；`now >= created_at + 30d` 时刷新入口直接
-401 `session_expired` 并吊销会话。
+`auth_sessions.expires_at` 在登录时一次写定 = `created_at + 30d`，刷新只改 `last_seen_at`，不延长硬顶。
+每次成功轮换都令新刷新令牌 `expires_at = min(now + 14d, session.expires_at)`；刷新令牌自身过期
+（14 天未续）返回 401 `TOKEN_EXPIRED` 并只吊销该令牌，会话到达 30 天硬顶返回 401 `SESSION_EXPIRED`。
 
 ## 刷新接口行为矩阵（三态）
 
@@ -96,15 +102,14 @@ T0 + 30 天 ----> 会话硬顶：任何刷新都 401 session_expired，并吊销
 | 请求体出现令牌字段 | 400 `TOKEN_IN_BODY_REJECTED` | 不读 body，不改库 |
 | 没带 Cookie | 401 `refresh_token_missing` | 无 |
 | 认不出的令牌 | 401 `refresh_token_unknown` | `auth_events.refresh_unknown_token` |
-| 未用过、未过期 | 200 `{"ok":true,"rotated":true}`；新 access/refresh 只经 Set-Cookie | 旧行 `used_at`/`rotated_at`/`claim_fp`、新行入库、`refresh_rotated`、宽限缓存 10 秒 |
-| 已用过；继任未用、≤10 秒、客户端指纹相同；缓存命中 | 200 与第一次**完全相同**的 Cookie；body 仍只有 ok/rotated | `refresh_grace_replay` |
+| 未用过、未过期 | 200 body 只含 `rotated/expires_at/session_expires_at/family_id`；新 access/refresh 只经 Set-Cookie | 旧行 `used_at`/`rotated_at`/`claim_fp`、新行入库、`refresh_rotated`、宽限缓存 10 秒 |
+| 已用过；继任未用、≤10 秒、客户端指纹相同；缓存命中 | 200 与第一次**完全相同**的 Cookie 与元数据 body | `refresh_grace_replay` |
 | 已用过；继任未用、≤10 秒、客户端指纹相同；缓存未就绪 | 最多等 3 秒；仍无结果按重放处理（fail-closed） | 同上或失败路径 |
 | 已用过；客户端指纹与首次轮换不同 | 401 `refresh_reuse_detected` | 全家 + 会话吊销；`reason=client_fingerprint_mismatch` |
 | 已用过；**继任已被使用** | 401 `refresh_reuse_detected`（`family_revoked: true`） | 全家 + 会话吊销、`refresh_reuse_detected` |
 | 已用过；超过 10 秒 | 401 `refresh_reuse_detected` | 同上 |
-| 令牌过期（14 天未续） | 401 `session_expired` | 全家 + 会话吊销；`reason=refresh_expired` |
-| 会话空闲超 14 天 | 401 `session_expired` | 全家 + 会话吊销；`reason=session_idle_expired` |
-| 会话超过 30 天硬顶 | 401 `session_expired` | 会话吊销、`session_expired` |
+| 刷新令牌自身过期（14 天未续） | 401 `TOKEN_EXPIRED` | 只吊销该令牌；`reason=refresh_token_expired` |
+| 会话超过 30 天硬顶（created_at+30d） | 401 `SESSION_EXPIRED` | 全家 + 会话吊销；`session_expired` |
 | 令牌/会话已被吊销 | 401 `refresh_token_revoked` / `session_revoked` | `refresh_on_revoked_token` |
 
 ## Cookie 属性
@@ -118,8 +123,10 @@ iam_access=<HS256 紧凑令牌>; Path=/api/iam; Max-Age=900; HttpOnly; Secure; S
 - `Secure`：只在 HTTPS 传输（本地 http 调试时浏览器会拒收，这是预期行为）；
 - `SameSite=Strict`：跨站请求不携带，CSRF 面收敛到同站；
 - `Path=/api/iam/auth`：只有刷新/登出接口会带上它；
-- 访问令牌也只放在 `iam_access` Cookie 里（Path=/api/iam，15 分钟），响应 body 不返回任何令牌；前端不再需要把令牌写内存或 localStorage。
-- 刷新成功响应统一为 `{"ok": true, "rotated": true}`；需要剩余秒数时读 `X-Access-Token-Expires-In` 响应头。
+- 访问令牌与刷新令牌都只放在 Cookie 里（`iam_access` Path=/api/iam 15 分钟；`rt` Path=/api/iam/auth 14 天），
+  响应 body 不返回任何令牌；前端不再需要把令牌写内存或 localStorage。
+- 刷新成功响应只含元数据：`{"rotated":true,"expires_at":...,"session_expires_at":...,"family_id":...}`；
+  需要访问令牌剩余秒数时读 `X-Access-Token-Expires-In` 响应头。
 - Cookie 只是纯数据（`CookieSpec`，由 `app.token_logic` 产生），Header 由路由层 `Response.set_cookie` 写入；
   因此 `import app.token_logic` 不会把 FastAPI 拖进 `sys.modules`（有测试断言）。
 
@@ -197,9 +204,9 @@ python scripts/ac2_offline.py
 
 # 6) 测试：两种跑法
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 41 passed, 3 skipped，EXIT 0
+python -m pytest -q                    # 期望 42 passed, 3 skipped，EXIT 0
 #    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 44 passed，EXIT 0
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 45 passed，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK

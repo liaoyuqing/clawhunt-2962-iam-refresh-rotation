@@ -15,7 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.token_logic import (  # noqa: E402
-    OUTCOME_EXPIRED,
+    OUTCOME_TOKEN_EXPIRED,
     OUTCOME_GRACE,
     OUTCOME_IN_PROGRESS,
     OUTCOME_REUSE,
@@ -121,8 +121,8 @@ def main() -> int:
         decide_refresh(RefreshState(found=True)) == OUTCOME_ROTATE,
     )
     check(
-        "expired token -> expired",
-        decide_refresh(RefreshState(found=True, expired=True)) == OUTCOME_EXPIRED,
+        "expired token -> TOKEN_EXPIRED",
+        decide_refresh(RefreshState(found=True, expired=True)) == OUTCOME_TOKEN_EXPIRED,
     )
     check(
         "session revoked beats fresh token",

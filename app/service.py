@@ -13,7 +13,6 @@ from .config import get_settings
 from .grace_store import get_grace_store, grace_key, lock_key
 from .models import AuthEvent, AuthSession, RefreshToken
 from .token_logic import (
-    OUTCOME_EXPIRED,
     OUTCOME_GRACE,
     OUTCOME_IN_PROGRESS,
     OUTCOME_REUSE,
@@ -21,11 +20,11 @@ from .token_logic import (
     OUTCOME_ROTATE,
     OUTCOME_SESSION_EXPIRED,
     OUTCOME_SESSION_REVOKED,
+    OUTCOME_TOKEN_EXPIRED,
     CookieSpec,
     GraceDecision,
     RefreshState,
     absolute_session_expiry,
-    capped_expiry,
     client_fingerprint,
     clear_refresh_cookie_spec,
     decide_refresh,
@@ -36,6 +35,7 @@ from .token_logic import (
     new_refresh_token,
     refresh_cookie_spec,
     sign_access_token,
+    sliding_expiry,
     token_ref,
     utcnow,
 )
@@ -133,8 +133,9 @@ def issue_session(
     session_id = uuid.uuid4()
     family_id = uuid.uuid4()
     raw = new_refresh_token()
-    expires_at = capped_expiry(
-        now, settings.refresh_token_ttl_seconds, now, settings.session_absolute_ttl_seconds
+    session_expires_at = absolute_session_expiry(now, settings.session_absolute_ttl_seconds)
+    expires_at = min(
+        sliding_expiry(now, settings.refresh_token_ttl_seconds), session_expires_at
     )
     session_row = AuthSession(
         id=session_id,
@@ -147,7 +148,7 @@ def issue_session(
         amr=amr or [],
         created_at=now,
         last_seen_at=now,
-        expires_at=expires_at,
+        expires_at=session_expires_at,
         created_by=user_id,
         updated_at=now,
     )
@@ -305,12 +306,40 @@ def _reuse(
     )
 
 
-def _expire(
+def _expire_token(
+    db: Session, *, row: RefreshToken, digest: str,
+    ip: str | None, user_agent: str | None, now: datetime,
+) -> RefreshResult:
+    """刷新令牌自身过期：只吊销这一枚令牌，不牵连同 family 的其他令牌。"""
+    if row.revoked_at is None:
+        row.revoked_at = now
+        row.updated_at = now
+    session_row = db.get(AuthSession, row.session_id)
+    _event(
+        db, org_id=row.org_id, user_id=session_row.user_id if session_row else None,
+        session_id=row.session_id, family_id=row.family_id,
+        event_type="refresh_token_expired",
+        detail={"token_ref": token_ref(digest), "reason": "refresh_token_expired"},
+        ip=ip, user_agent=user_agent, now=now,
+    )
+    db.commit()
+    return RefreshResult(
+        status_code=401,
+        body={
+            "error": "TOKEN_EXPIRED",
+            "reason": "refresh_token_expired",
+            "token_revoked": True,
+        },
+        events=["refresh_token_expired"],
+    )
+
+
+def _expire_session(
     db: Session, *, row: RefreshToken, session_row: AuthSession | None,
     digest: str, ip: str | None, user_agent: str | None, now: datetime,
     reason: str,
 ) -> RefreshResult:
-    """过期令牌走到终点：吊销整个 family 与会话，写事件，返回 401 session_expired。"""
+    """会话到达 30 天硬顶：吊销整个 family 与会话，要求重新登录。"""
     db.execute(
         update(RefreshToken)
         .where(RefreshToken.family_id == row.family_id, RefreshToken.revoked_at.is_(None))
@@ -323,20 +352,20 @@ def _expire(
     _event(
         db, org_id=row.org_id, user_id=session_row.user_id if session_row else None,
         session_id=row.session_id, family_id=row.family_id,
-        event_type="refresh_token_expired",
-        detail={"token_ref": token_ref(digest), "reason": reason, "family_revoked": True},
+        event_type="session_expired",
+        detail={"token_ref": token_ref(digest), "reason": reason},
         ip=ip, user_agent=user_agent, now=now,
     )
     db.commit()
     return RefreshResult(
         status_code=401,
         body={
-            "error": "session_expired",
+            "error": "SESSION_EXPIRED",
             "reason": reason,
-            "family_revoked": True,
-            "message": "refresh token expired; re-authentication required",
+            "session_revoked": True,
+            "message": "session reached its absolute lifetime; re-authentication required",
         },
-        events=["refresh_token_expired"],
+        events=["session_expired"],
     )
 
 
@@ -542,27 +571,10 @@ def rotate_refresh(
         )
 
     if outcome == OUTCOME_SESSION_EXPIRED:
-        if session_row is not None and session_row.revoked_at is None:
-            session_row.revoked_at = now
-            session_row.revoke_reason = "session_expired"
-            session_row.updated_at = now
-        _event(
-            db,
-            org_id=row.org_id,
-            user_id=session_row.user_id if session_row else None,
-            session_id=row.session_id,
-            family_id=row.family_id,
-            event_type="session_expired",
-            detail={"reason": "absolute_30d_cap"},
-            ip=ip,
-            user_agent=user_agent,
-            now=now,
-        )
-        db.commit()
-        return RefreshResult(
-            status_code=401,
-            body={"error": "session_expired", "message": "session reached its absolute lifetime"},
-            events=["session_expired"],
+        reason = "absolute_30d_cap" if state.session_absolute_expired else "session_max_lifetime"
+        return _expire_session(
+            db, row=row, session_row=session_row, digest=digest,
+            ip=ip, user_agent=user_agent, now=now, reason=reason,
         )
 
     if outcome == OUTCOME_REUSE:
@@ -584,11 +596,10 @@ def rotate_refresh(
             token_id=row.id,
         )
 
-    if outcome == OUTCOME_EXPIRED:
-        reason = "refresh_expired" if row.expires_at <= now else "session_idle_expired"
-        return _expire(
-            db, row=row, session_row=session_row, digest=digest,
-            ip=ip, user_agent=user_agent, now=now, reason=reason,
+    if outcome == OUTCOME_TOKEN_EXPIRED:
+        return _expire_token(
+            db, row=row, digest=digest,
+            ip=ip, user_agent=user_agent, now=now,
         )
 
     # outcome == OUTCOME_ROTATE：正常轮换（并发下由 Redis 锁 + 条件更新保证只轮换一次）
@@ -614,11 +625,9 @@ def rotate_refresh(
                 body={"error": "session_revoked", "message": "session is no longer valid"},
             )
         new_raw = new_refresh_token()
-        new_expires_at = capped_expiry(
-            now,
-            settings.refresh_token_ttl_seconds,
-            session_row.created_at,
-            settings.session_absolute_ttl_seconds,
+        new_expires_at = min(
+            sliding_expiry(now, settings.refresh_token_ttl_seconds),
+            session_row.expires_at,
         )
         new_row = RefreshToken(
             id=new_id,
@@ -634,12 +643,6 @@ def rotate_refresh(
         )
         db.add(new_row)
         session_row.last_seen_at = now
-        session_row.expires_at = capped_expiry(
-            now,
-            settings.refresh_token_ttl_seconds,
-            session_row.created_at,
-            settings.session_absolute_ttl_seconds,
-        )
         session_row.updated_at = now
         _event(
             db,
@@ -656,7 +659,12 @@ def rotate_refresh(
         db.commit()
 
         access, ttl = _access_token(session_row, now)
-        body = {"ok": True, "rotated": True}
+        body = {
+            "rotated": True,
+            "expires_at": iso(new_expires_at),
+            "session_expires_at": iso(session_row.expires_at),
+            "family_id": str(row.family_id),
+        }
         store.set(
             key,
             {

@@ -34,7 +34,7 @@ OUTCOME_REUSE = "refresh_reuse_detected"
 OUTCOME_IN_PROGRESS = "refresh_in_progress"
 OUTCOME_UNKNOWN = "refresh_token_unknown"
 OUTCOME_REVOKED = "refresh_token_revoked"
-OUTCOME_EXPIRED = "refresh_token_expired"
+OUTCOME_TOKEN_EXPIRED = "token_expired"
 OUTCOME_SESSION_REVOKED = "session_revoked"
 OUTCOME_SESSION_EXPIRED = "session_expired"
 
@@ -182,10 +182,10 @@ def decide_refresh(state: RefreshState) -> str:
         return OUTCOME_REVOKED
     if state.session_revoked:
         return OUTCOME_SESSION_REVOKED
-    if state.session_absolute_expired:
+    if state.expired:
+        return OUTCOME_TOKEN_EXPIRED
+    if state.session_absolute_expired or state.session_expired:
         return OUTCOME_SESSION_EXPIRED
-    if state.expired or state.session_expired:
-        return OUTCOME_EXPIRED
     if state.used:
         if state.grace_record:
             return OUTCOME_GRACE

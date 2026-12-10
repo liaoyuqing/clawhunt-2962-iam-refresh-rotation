@@ -86,7 +86,9 @@ def _refresh_response(response: Response, result, settings) -> dict:
             key=spec.name, value=spec.value, max_age=spec.max_age, path=spec.path,
             secure=spec.secure, httponly=spec.httponly, samesite=spec.samesite,
         )
-    return {"ok": True, "rotated": True} if result.status_code == 200 else result.body
+    # 200 的 body 由 service 构造，只含 rotated/expires_at/session_expires_at/family_id；
+    # 这里绝不把任何令牌字段放进 JSON。
+    return result.body
 
 
 @router.post("/refresh")
