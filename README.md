@@ -173,7 +173,7 @@ python scripts/selfcheck.py
 # SELFCHECK PASS 9/9
 ```
 
-`evidence/` 里留着本次交付的原始输出，可直接翻：`stability.log`（连续 10 次全套 `EXIT=0`，末行 `RESULT: PASS stable=10/10`）、`pytest_sqlite.txt`、`single_file.txt`、`verify_offline.txt`、`ac2_offline.txt`、`offline-bundle.log`（解压 bundle → 两个脚本各自末行 + SHA256SUMS 校验）。本轮返修另加：`pytest_pg16.log`（PG16 全套 87 passed / 0 skipped，5 条 PG-only 用例逐条 PASSED，PG CHECK 约束实跑）、`pytest_redis.log`（真实 Redis 后端全套 87 passed，含 AC2 并发与宽限过期判重放）、`pytest_sqlite_r35.log`（裸跑回归 82 passed / 5 skipped）、`anon-r35.log`（匿名拉取干净树复跑 PG）、`check_sums.txt`（受控文件摘要清单）。
+`evidence/` 里留着本次交付的原始输出，可直接翻：`stability.log`（连续 10 次全套 `EXIT=0`，末行 `RESULT: PASS stable=10/10`）、`pytest_sqlite.txt`、`single_file.txt`、`verify_offline.txt`、`ac2_offline.txt`、`offline-bundle.log`（解压 bundle → 两个脚本各自末行 + SHA256SUMS 校验）。本轮返修另加：`pytest_pg16.log`（PG16 全套 87 passed / 0 skipped，5 条 PG-only 用例逐条 PASSED，PG CHECK 约束实跑）、`pytest_redis.log`（真实 Redis 后端全套 87 passed，含 AC2 并发与宽限过期判重放）、`pytest_sqlite_r36.log`（裸跑回归 82 passed / 5 skipped）、`anon-r36.log`（匿名拉取干净树复跑 PG）、`selfcheck_r36.log`、`check_sums.txt`（受控文件摘要清单）。本轮同时把上一版误带的 CRLF 噪音清零：`tests/` 6 个、`scripts/` 4 个及 `docs/ac-boundary.md`、`evidence/stability.log` 全部恢复成基线 `3e00edf` 的原样字节（LF），可用 codeload 拉两个 commit 逐文件比对验证。
 
 ### 无外网验收：解压即跑的最小包
 
@@ -241,7 +241,7 @@ python scripts/demo_flow.py
 - **PG 专有 CHECK**：`scripts/pg_check_constraint.py` 自建 schema、跑迁移、读 `pg_constraint` 确认 `ck_refresh_tokens_hash_sha256_hex` 存在，再绕 ORM 直插 6 类非法 `token_hash`（明文/长短不符/大写/非十六进制/空串），全部被拒，合法 64 位小写十六进制可写；`RESULT: PASS cases=11`。
 - **Redis 宽限后端**：解析结果 `backend=redis` / `RedisGraceStore` / `ping=True`；`scripts/redis_live.py` 把 `SET NX PX` 取锁、Lua 比较 holder 释放、`SETEX` 暂存一组令牌、`RPUSH`+`BLPOP` 就绪通知逐条跑通（`RESULT: PASS checks=17`，等待方 0.69s 被唤醒、缺 key 1.14s 超时返回），AC2 文件在真实 Redis 上 9 passed，全套 87 passed。
 - **环境变量只写名字**：服务用 `IAM_DATABASE_URL` / `IAM_ACCESS_TOKEN_SECRET` / `IAM_REDIS_URL`；测试用 `IAM_TEST_DATABASE_URL`（开启 PG 用例）与 `IAM_REDIS_URL`（默认 Redis 宽限后端），可选 `IAM_GRACE_BACKEND`。夹具自建 schema `iam2962_t_<run>` 与键前缀 `iam2962:t<run>:`，跑完即删。
-- **证据与复现**：完整命令、AC 覆盖矩阵、CHECK 与 Redis 原语实测明细见 `docs/ac-environment.md`；原始输出在 `evidence/pytest_pg16.log`、`evidence/pytest_redis.log`、`evidence/pytest_sqlite_r35.log`、`evidence/anon-r35.log`。
+- **证据与复现**：完整命令、AC 覆盖矩阵、CHECK 与 Redis 原语实测明细见 `docs/ac-environment.md`；原始输出在 `evidence/pytest_pg16.log`、`evidence/pytest_redis.log`、`evidence/pytest_sqlite_r36.log`、`evidence/anon-r36.log`、`evidence/selfcheck_r36.log`；`anon-r36.log` 里写着被 codeload 匿名复跑的那个 commit 的完整 sha。
 
 ## 安全要点
 

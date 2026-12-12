@@ -5,12 +5,12 @@
 
 ## 档位矩阵
 
-| 档位 | 环境变量 | 数据库 | 宽限后端 | 实测（本轮 r35） | 证据 |
+| 档位 | 环境变量 | 数据库 | 宽限后端 | 实测（本轮 r36） | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| 裸跑 | 无 | 临时文件 SQLite（`app/lite.py` 建表，去掉 PG 专有 CHECK） | memory（夹具强制） | 82 passed, 5 skipped, EXIT 0 | `evidence/pytest_sqlite_r35.log` |
+| 裸跑 | 无 | 临时文件 SQLite（`app/lite.py` 建表，去掉 PG 专有 CHECK） | memory（夹具强制） | 82 passed, 5 skipped, EXIT 0 | `evidence/pytest_sqlite_r36.log` |
 | pg-full | `IAM_TEST_DATABASE_URL` | PostgreSQL 16 独立 schema（夹具建/毁） | memory | 87 passed, 0 skipped, EXIT 0 | `evidence/pytest_pg16.log` |
 | pg+redis | `IAM_TEST_DATABASE_URL` + `IAM_REDIS_URL` | 同上 | `RedisGraceStore` | 87 passed, 0 skipped, EXIT 0 | `evidence/pytest_redis.log` |
-| 匿名副本 | 同上 | 同上 | `RedisGraceStore` | codeload 匿名拉取干净树后复跑 PG 全套：87 passed, 0 skipped, EXIT 0（124.68s） | `evidence/anon-r35.log` |
+| 匿名副本 | 同上 | 同上 | `RedisGraceStore` | codeload 匿名拉取干净树后复跑 PG 全套：87 passed, 0 skipped, EXIT 0 | `evidence/anon-r36.log`（内含被复跑 commit 的完整 sha） |
 
 裸跑那 5 条 skip 正是 PG-only 用例（见下节），87 - 5 = 82，两档口径对得上，没有别的用例被环境改变。
 
@@ -121,8 +121,8 @@ SQLite 兜底建表（`app/lite.py`）会跳过它，所以这条约束只能在
 | --- | --- |
 | `evidence/pytest_pg16.log` | schema 与 alembic 全量输出、`select version()` 自证 PG 16.16、87 passed、5 条 `-v` PASSED、CHECK 脚本结果 |
 | `evidence/pytest_redis.log` | 后端解析（`backend=redis` / `RedisGraceStore` / ping True）、17 项原语、AC2 9 passed、全套 87 passed |
-| `evidence/pytest_sqlite_r35.log` | 裸跑 82 passed / 5 skipped 与两档口径对照 |
-| `evidence/anon-r35.log` | codeload 匿名拉取干净目录后的 PG 复跑 |
+| `evidence/pytest_sqlite_r36.log` | 裸跑 82 passed / 5 skipped 与两档口径对照 |
+| `evidence/anon-r36.log` | codeload 匿名拉取干净目录后的 PG 复跑（含完整 commit sha） |
 | `evidence/check_sums.txt`、`evidence/offline-bundle.log` | 受控文件摘要与离线包（本轮重建） |
 
 所有日志里的连接串都已打码成 `postgresql+psycopg://***@***:5433/***` 与 `redis://***/5`，不含主机、口令与库名。

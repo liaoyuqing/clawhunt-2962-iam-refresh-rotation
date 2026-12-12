@@ -1,0 +1,29 @@
+# SQLite 裸跑回归日志（r36）
+# 生成: 2026-12-12 Asia/Shanghai · 无任何 IAM_* 环境变量（临时文件 SQLite + 进程内 memory 宽限后端）
+# 目的：证明本轮补 PG/Redis 证据、恢复基线字节之后，默认路径没有退化。
+
+## 0. 结论
+# - 82 passed, 5 skipped, 0 failed，EXIT 0
+# - 被 skip 的 5 条正是 PG-only 用例（test_ac2_concurrent.py:21/:146/:193、test_ac3_hash_only.py:17、test_successor_lock.py:26）
+# - 82 + 5 = 87，与 PG16 上的 87 passed 完全对齐 => 没有任何用例被环境改变口径
+
+## 1. 运行
+$ python -m pytest -q -rs -p no:cacheprovider
+[conftest] IAM_TEST_DATABASE_URL is not set: falling back to a temporary SQLite database; PostgreSQL-only tests are skipped (set it to run every case).
+
+.........s.....................ss..s...s................................ [ 82%]
+...............                                                          [100%]
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_successor_lock.py:26: requires PostgreSQL: SELECT ... FOR UPDATE blocks the other connection
+SKIPPED [1] tests\test_ac2_concurrent.py:146: requires PostgreSQL: cross-connection row locking
+SKIPPED [1] tests\test_ac2_concurrent.py:193: requires PostgreSQL: SQLite has a single writer, concurrent claims collide on the database lock
+SKIPPED [1] tests\test_ac2_concurrent.py:21: requires PostgreSQL: cross-connection row locking
+SKIPPED [1] tests\test_ac3_hash_only.py:17: requires PostgreSQL: the detail::text cast is PG-only syntax
+82 passed, 5 skipped in 59.20s
+EXIT 0
+
+## 2. 口径对照
+# | 档位 | passed | skipped | 证据 |
+# | 裸跑 SQLite | 82 | 5 | evidence/pytest_sqlite_r36.log（本文件） |
+# | PG16 | 87 | 0 | evidence/pytest_pg16.log |
+# | PG16 + Redis | 87 | 0 | evidence/pytest_redis.log |

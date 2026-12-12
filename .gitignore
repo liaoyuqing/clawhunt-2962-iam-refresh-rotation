@@ -14,9 +14,9 @@ __pycache__/
 !evidence/offline-bundle.log
 !evidence/pytest_pg16.log
 !evidence/pytest_redis.log
-!evidence/pytest_sqlite_r35.log
-!evidence/anon-r35.log
-!evidence/selfcheck_r35.log
+!evidence/pytest_sqlite_r36.log
+!evidence/anon-r36.log
+!evidence/selfcheck_r36.log
 .coverage
 *.db
 *.db-wal

@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 URL = os.environ.get("IAM_REDIS_URL", "").strip()
-PREFIX = (os.environ.get("IAM_REDIS_KEY_PREFIX") or "iam:") + f"r35live:{uuid.uuid4().hex[:8]}:"
+PREFIX = (os.environ.get("IAM_REDIS_KEY_PREFIX") or "iam:") + f"liveprobe:{uuid.uuid4().hex[:8]}:"
 
 
 def masked(url: str) -> str:
