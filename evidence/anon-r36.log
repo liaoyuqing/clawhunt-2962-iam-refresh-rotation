@@ -1,0 +1,32 @@
+# 匿名副本复跑日志（r36）
+# 生成: 2026-12-12 Asia/Shanghai
+# 做法：不登录、不带任何凭据，从 codeload 公开地址拉取推送后的树到全新目录（目录内没有 .git），
+#       只设 IAM_TEST_DATABASE_URL（PG16），跑整套 pytest。
+
+## 0. 结论
+# - 被复跑的提交：fc0e6b18f55e8ea0a024d390dd99260a9e223b00（完整 40 位）
+# - 拉取：https://codeload.github.com/liaoyuqing/clawhunt-2962-iam-refresh-rotation/tar.gz/fc0e6b18f55e8ea0a024d390dd99260a9e223b00
+# - tar.gz 大小：118279 字节；解包 72 个文件；无 .git 目录
+# - 与基线 3e00edf 逐字节比对：tests/ 6 个、scripts/ 4 个、docs/ac-boundary.md、evidence/stability.log 共 12 个文件全部 12/12 相同
+# - 结果：87 passed, 0 skipped, 0 failed，EXIT 0（见第 2 节）
+#
+# 关于「最终提交」：本文件本身也是仓库内容，所以被 codeload 复跑的那次提交不可能预先写有自己的 sha。
+# 本日志因此如实记录被复跑的 fc0e6b1；它之后的提交只新增本文件（其余 72 个文件逐字节不变），
+# 该提交的 sha 见仓库 main 分支 head。读者可对两者各拉一次 tar.gz 逐文件比对来核对这一点。
+
+## 1. 拉取与树核对
+$ curl -L -o r36.tar.gz https://codeload.github.com/liaoyuqing/clawhunt-2962-iam-refresh-rotation/tar.gz/fc0e6b18f55e8ea0a024d390dd99260a9e223b00
+# 118279 bytes
+$ tar -xzf r36.tar.gz
+TREE clawhunt-2962-iam-refresh-rotation-fc0e6b18f55e8ea0a024d390dd99260a9e223b00
+FILES 72
+HAS_GIT False
+TWELVE_SAME 12/12
+
+## 2. 在全新目录里跑 PG 全套
+$ IAM_TEST_DATABASE_URL=<PG16> python -m pytest -q -rs -p no:cacheprovider
+........................................................................ [ 82%]
+...............                                                          [100%]
+87 passed in 121.33s (0:02:01)
+EXIT 0
+# 与仓库内 evidence/pytest_pg16.log 的 87 passed 一致：推上去的树在陌生目录、只给一个环境变量也能全过。
