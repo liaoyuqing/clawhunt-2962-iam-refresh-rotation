@@ -79,7 +79,7 @@ psycopg 直连 URI 则要把等号转义成 `%3D`。两条路径都实测过，�
 | `test_ac3_database_stores_only_token_hash` | `tests/test_ac3_hash_only.py:17` | `detail::text` 是 PG 专有语法 | PASSED |
 | `test_successor_for_update_blocks_replay_decision_until_commit` | `tests/test_successor_lock.py:26` | SQLite 忽略 `FOR UPDATE`，测不到真阻塞 | PASSED |
 
-五条单跑：`5 passed in 8.59s`，EXIT 0。断言没有任何按环境的放宽——同样的用例、同样的期望值，只是裸跑时缺能力。
+五条单跑：`5 passed in 8.70s`，EXIT 0。断言没有任何按环境的放宽——同样的用例、同样的期望值，只是裸跑时缺能力。
 
 ## PG 专有 CHECK 实跑
 
@@ -113,7 +113,7 @@ SQLite 兜底建表（`app/lite.py`）会跳过它，所以这条约束只能在
 | 暂存一组令牌（`SETEX` + PX） | `app/grace_store.py:90-102` | 读回同组值，`pttl` ≈ 9905ms，过期后读 None |
 | 就绪通知（`RPUSH <key>:ready` + `BLPOP`） | `app/grace_store.py:90-113` | 等待方 0.69s 被唤醒；信号键带 TTL 不堆积；缺 key 时 1.14s 超时返回 |
 
-在此基础上，AC2 文件 9 passed（16.17s），全套 87 passed（134.87s），两次都是 EXIT 0。
+在此基础上，AC2 文件 9 passed（16.56s），全套 87 passed（132.49s），两次都是 EXIT 0。
 
 ## 证据索引
 

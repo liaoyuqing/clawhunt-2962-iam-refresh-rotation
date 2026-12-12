@@ -2,7 +2,7 @@
 # 生成: 2026-12-12 Asia/Shanghai · 无外部数据库/Redis（裸跑口径）
 # 说明：第 1 步就是裸跑 pytest，所以 82 passed / 5 skipped 与 evidence/pytest_sqlite_r36.log 一致。
 
-[1/9] pytest         PASS  exit=0  82 passed, 5 skipped in 59.35s
+[1/9] pytest         PASS  exit=0  82 passed, 5 skipped in 59.33s
 [2/9] verify_offline PASS  exit=0  RESULT: PASS cases=6
 [3/9] verify_contract PASS  exit=0  RESULT: PASS (50/50 checks)
 [4/9] ac2_offline    PASS  exit=0  RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
