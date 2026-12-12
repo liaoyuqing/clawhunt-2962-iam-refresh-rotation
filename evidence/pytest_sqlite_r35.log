@@ -1,0 +1,25 @@
+# SQLite 裸跑回归（返修 r35 · 确认没破坏原路径）
+# 生成: 2026-12-12 Asia/Shanghai · 不设任何 IAM_* 环境变量（无数据库、无 Redis）
+# 环境: Python 3.11.9 / pytest 8.3.4
+
+$ python -m pytest -q -rs
+
+[conftest] IAM_TEST_DATABASE_URL is not set: falling back to a temporary SQLite database; PostgreSQL-only tests are skipped (set it to run every case).
+
+.......s.s...s.........s..s............................................. [ 82%]
+...............                                                          [100%]
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_ac2_concurrent.py:193: requires PostgreSQL: SQLite has a single writer, concurrent claims collide on the database lock
+SKIPPED [1] tests\test_ac2_concurrent.py:21: requires PostgreSQL: cross-connection row locking
+SKIPPED [1] tests\test_ac2_concurrent.py:146: requires PostgreSQL: cross-connection row locking
+SKIPPED [1] tests\test_successor_lock.py:26: requires PostgreSQL: SELECT ... FOR UPDATE blocks the other connection
+SKIPPED [1] tests\test_ac3_hash_only.py:17: requires PostgreSQL: the detail::text cast is PG-only syntax
+82 passed, 5 skipped in 59.49s
+EXIT 0
+
+# 口径对照：
+#   SQLite 裸跑   82 passed, 5 skipped
+#   PG16 实跑    87 passed, 0 skipped   （evidence/pytest_pg16.log）
+# 两边的 5 条 skip 完全一致，说明 PG 那次多出来的正是这 5 条，没有别的用例被环境改变。
+# 本轮改动只新增 scripts/pg_check_constraint.py、scripts/redis_live.py 与文档/证据，未动 app/ 与 tests/，
+# 所以裸跑口径与上一版保持一致（仍是 82 passed, 5 skipped）。

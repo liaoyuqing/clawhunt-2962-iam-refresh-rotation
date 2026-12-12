@@ -1,0 +1,102 @@
+# PostgreSQL 16 实跑日志（返修 1 · major）
+# 生成: 2026-12-12 Asia/Shanghai · 目标库 PostgreSQL 16.16 + pgvector 0.8.7
+# 环境: Windows 10.0.26300 / Python 3.11.9 / pytest 8.3.4 / psycopg 3.2.3 / alembic 1.14.0
+# 连接串只从 IAM_TEST_DATABASE_URL 注入；日志中的 DSN 一律打码为 postgresql+psycopg://***@***:5433/***，
+# 真实主机、用户、口令、库名不落盘。
+
+## 0. 结论（先看这里）
+# - alembic upgrade head：0001 -> 0005_align_spec_columns，EXIT 0
+# - 全套 pytest（含此前 5 条 PG 专用 skip 用例）：87 passed，0 skipped，0 failed，EXIT 0
+# - 5 条核心用例逐条 -v 复跑：5 passed，EXIT 0（下面每条都有 PASSED 行）
+# - PG 专有 CHECK（token_hash 必须是 64 位小写十六进制）实跑：RESULT: PASS cases=11，EXIT 0
+
+## 1. 隔离 schema + 迁移（alembic upgrade head）
+# 自建 schema 避免污染公共测试库；连接 = IAM_TEST_DATABASE_URL + options=-csearch_path=<schema>
+$ python -c "create schema s2962r35"
+SCHEMA s2962r35 reset
+
+$ python -m alembic upgrade head
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001_iam_sessions, auth_sessions / refresh_tokens
+INFO  [alembic.runtime.migration] Running upgrade 0001_iam_sessions -> 0002_refresh_claim_fp, refresh_tokens.claim_fp：首次轮换请求的来源指纹（只作审计）
+INFO  [alembic.runtime.migration] Running upgrade 0002_refresh_claim_fp -> 0003_auth_events, auth_events 审计表 + auth_sessions.client_fp（会话不存 IP 原文）
+INFO  [alembic.runtime.migration] Running upgrade 0003_auth_events -> 0004_session_ip, auth_sessions.ip：题面要求的会话 IP 列，存合法 IP 字面量（IPv4/IPv6 文本，45 字符够用）
+INFO  [alembic.runtime.migration] Running upgrade 0004_session_ip -> 0005_align_spec_columns, 题面列对齐：删除两个自创的指纹列（0002/0003 加的审计列）
+EXIT 0
+
+$ python -m alembic current
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+0005_align_spec_columns (head)
+EXIT 0
+
+## 2. 目标库自证（版本 / 表 / 扩展 / CHECK）
+# 连接同上（search_path 指向本次迁移的 schema），只读查询输出：
+select version(): PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 12.3.0 20230508 (Anolis OS 12.3.0-15), 64-bit
+current_schema: s2962r35
+tables: alembic_version, auth_events, auth_sessions, refresh_tokens
+pgvector: 0.8.7
+alembic_version: 0005_align_spec_columns
+CHECK ck_refresh_tokens_hash_sha256_hex => CHECK (((token_hash)::text ~ '^[0-9a-f]{64}$'::text))
+
+## 3. 全套 pytest（这就是买方要的那一次日志）
+# 夹具行为：见 tests/conftest.py:21-129 —— 有 IAM_TEST_DATABASE_URL 时自建 iam2962_t_<run> schema
+# 并对它执行 alembic upgrade head，结束后 DROP CASCADE；因此每个测试进程都在 PG 上、且互不干扰。
+$ IAM_TEST_DATABASE_URL=<PG16> python -m pytest -q -rs
+........................................................................ [ 82%]
+...............                                                          [100%]
+87 passed in 119.29s (0:01:59)
+EXIT 0
+# -rs 只会在有 skip 时打印 SKIPPED 段；本次没有任何 SKIPPED 行 => 0 skipped。
+# 裸跑（SQLite）同口径是 82 passed, 5 skipped：87 - 5 = 82，说明那 5 条在 PG 上确实执行了。
+
+## 4. 此前被 skip 的 5 条用例逐条复跑（-v）
+$ python -m pytest -v -rs -p no:cacheprovider <5 个 node id>
+============================= test session starts =============================
+platform win32 -- Python 3.11.9, pytest-8.3.4, pluggy-1.7.0
+rootdir: <repo>
+configfile: pytest.ini
+collecting ... collected 5 items
+
+tests/test_ac3_hash_only.py::test_ac3_database_stores_only_token_hash PASSED [ 20%]
+tests/test_successor_lock.py::test_successor_for_update_blocks_replay_decision_until_commit PASSED [ 40%]
+tests/test_ac2_concurrent.py::test_ac2_memory_store_multi_thread_identical_tokens PASSED [ 60%]
+tests/test_ac2_concurrent.py::test_ac2_two_concurrent_refresh_requests_get_identical_tokens PASSED [ 80%]
+tests/test_ac2_concurrent.py::test_ac2_memory_backend_single_instance_returns_identical_tokens PASSED [100%]
+
+============================== 5 passed in 8.59s ===============================
+EXIT 0
+# 对应位置（返修原文点名的行）:
+#   tests/test_ac2_concurrent.py:21  -> test_ac2_two_concurrent_refresh_requests_get_identical_tokens  PASSED
+#   tests/test_ac2_concurrent.py:146 -> test_ac2_memory_backend_single_instance_returns_identical_tokens  PASSED
+#   tests/test_ac2_concurrent.py:193 -> test_ac2_memory_store_multi_thread_identical_tokens  PASSED
+#   tests/test_ac3_hash_only.py:17   -> test_ac3_database_stores_only_token_hash  PASSED
+#   tests/test_successor_lock.py:26  -> test_successor_for_update_blocks_replay_decision_until_commit  PASSED
+
+## 5. PG 专有 CHECK 实跑（app/lite.py 在 SQLite 兜底建表时会去掉它，所以必须在 PG 上验）
+$ IAM_TEST_DATABASE_URL=<PG16> python scripts/pg_check_constraint.py
+# 脚本自建 schema -> alembic upgrade head -> 用 psycopg 直插非法/合法 token_hash -> DROP schema
+DSN: postgresql+psycopg://***@***:5433/***
+SCHEMA: pgchk_73e89253
+PG: PostgreSQL 16.16
+ALEMBIC: 0005_align_spec_columns
+[PASS] server is PostgreSQL
+[PASS] migrated to head 0005_align_spec_columns — 0005_align_spec_columns
+[PASS] CHECK ck_refresh_tokens_hash_sha256_hex exists on refresh_tokens — CHECK (((token_hash)::text ~ '^[0-9a-f]{64}$'::text))
+[PASS] CHECK is the SHA-256 hex regex — CHECK (((token_hash)::text ~ '^[0-9a-f]{64}$'::text))
+[PASS] rejected plain text — CHECK constraint=ck_refresh_tokens_hash_sha256_hex
+[PASS] rejected 62 hex chars — CHECK constraint=ck_refresh_tokens_hash_sha256_hex
+[PASS] rejected 66 hex chars — varchar(64) length limit
+[PASS] rejected uppercase hex — CHECK constraint=ck_refresh_tokens_hash_sha256_hex
+[PASS] rejected non-hex characters — CHECK constraint=ck_refresh_tokens_hash_sha256_hex
+[PASS] rejected empty string — CHECK constraint=ck_refresh_tokens_hash_sha256_hex
+[PASS] accepted 64 lowercase hex — rows=1
+RESULT: PASS cases=11
+EXIT 0
+# 说明：66 位值先撞 varchar(64) 列宽，撞不到 CHECK；其余非法值都由
+# ck_refresh_tokens_hash_sha256_hex 这一个 CHECK 拒绝（错误里点名约束，可确认不是应用层拦截）。
+
+## 6. 清理
+# alembic 用的 s2962r35 与 CHECK 脚本用的 pgchk_* schema 均在结束时 DROP；
+# pytest 夹具自建的 iam2962_t_* schema 由夹具 DROP CASCADE。公共测试库不留本次残留。

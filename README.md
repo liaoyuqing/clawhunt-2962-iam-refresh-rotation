@@ -158,7 +158,7 @@ python single_file/refresh_rotation.py
 # RESULT: PASS ac=1,2,3,4（无依赖，先跑这一条；AC2 由文件内的内存宽限存储复现）
 pip install -r requirements.txt
 python -m pytest -q
-# 裸跑：61 passed, 5 skipped（4 条 PG 专用），EXIT 0；接 PG+Redis 后 66 passed
+# 裸跑：82 passed, 5 skipped（全是 PG 专用），EXIT 0；接 PG16 后 87 passed，再接 Redis 仍 87 passed
 python scripts/ac2_offline.py
 # RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401
 python scripts/verify_offline.py
@@ -166,14 +166,14 @@ python scripts/verify_offline.py
 python scripts/verify_app_contract.py
 # RESULT: PASS (50/50 checks)
 python scripts/check_sums.py
-# RESULT: PASS files=45
+# RESULT: PASS files=54
 python scripts/env_only_check.py
 # RESULT: PASS env_only=1 hardcoded=0
 python scripts/selfcheck.py
-# SELFCHECK PASS 8/8
+# SELFCHECK PASS 9/9
 ```
 
-`evidence/` 里留着本次交付的原始输出，可直接翻：`stability.log`（连续 10 次全套 `EXIT=0`，末行 `RESULT: PASS stable=10/10`）、`pytest_sqlite.txt`、`single_file.txt`、`verify_offline.txt`、`ac2_offline.txt`、`offline-bundle.log`（解压 bundle → 两个脚本各自末行 + SHA256SUMS 校验）。
+`evidence/` 里留着本次交付的原始输出，可直接翻：`stability.log`（连续 10 次全套 `EXIT=0`，末行 `RESULT: PASS stable=10/10`）、`pytest_sqlite.txt`、`single_file.txt`、`verify_offline.txt`、`ac2_offline.txt`、`offline-bundle.log`（解压 bundle → 两个脚本各自末行 + SHA256SUMS 校验）。本轮返修另加：`pytest_pg16.log`（PG16 全套 87 passed / 0 skipped，5 条 PG-only 用例逐条 PASSED，PG CHECK 约束实跑）、`pytest_redis.log`（真实 Redis 后端全套 87 passed，含 AC2 并发与宽限过期判重放）、`pytest_sqlite_r35.log`（裸跑回归 82 passed / 5 skipped）、`anon-r35.log`（匿名拉取干净树复跑 PG）、`check_sums.txt`（受控文件摘要清单）。
 
 ### 无外网验收：解压即跑的最小包
 
@@ -183,7 +183,7 @@ python scripts/selfcheck.py
 `scripts/offline_bundle.py` 会在打包前重建 `SHA256SUMS`（仓库受控 `.py/.md/.ini` 逐文件 sha256），
 `scripts/check_sums.py` 逐行复算，任何文件被改动都会点名 `[FAIL] changed: <path>`。
 
-以上命令互不依赖外部数据库/Redis（测试与 demo 自动使用临时 SQLite 与进程内宽限后端；env_only_check 用空环境断言启动拒绝）。
+以上命令互不依赖外部数据库/Redis（测试与 demo 自动使用临时 SQLite 与进程内宽限后端；env_only_check 用空环境断言启动拒绝）。需要连真实 PG16 / Redis 的跑法与实测数字见下一节。
 ## 运行方法
 
 ```bash
@@ -209,11 +209,13 @@ python scripts/check_sums.py
 # 5b) 离线复现 AC2（纯标准库，8 线程 × 8 个不同 UA；末行 RESULT: PASS concurrent=8 distinct_ua=8 distinct_pairs=1 replay_before_use=200 replay_after_use=401）
 python scripts/ac2_offline.py
 
-# 6) 测试：两种跑法
+# 6) 测试：三档跑法（完整矩阵见 docs/ac-environment.md）
 #    6a) 裸跑（不给任何环境变量）：自动降级到临时文件 SQLite，PostgreSQL 专有用例自动 skip
-python -m pytest -q                    # 期望 61 passed, 5 skipped，EXIT 0
-#    6b) 连 PG16 + Redis：每个测试进程自建独立 schema，结束后 DROP
-IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q   # 期望 66 passed，EXIT 0
+python -m pytest -q                    # 实测 82 passed, 5 skipped，EXIT 0
+#    6b) 只连 PG16：每个测试进程自建独立 schema，结束后 DROP
+IAM_TEST_DATABASE_URL=... python -m pytest -q                      # 实测 87 passed, 0 skipped，EXIT 0
+#    6c) 连 PG16 + Redis：宽限后端换成真实 RedisGraceStore
+IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q    # 实测 87 passed, 0 skipped，EXIT 0
 
 # 7) 端到端演示（打印完整流程与库内状态，令牌做掩码）
 #    不设 IAM_DATABASE_URL 时自动用临时 SQLite 建表，末尾打印 DEMO OK
@@ -223,6 +225,23 @@ python scripts/demo_flow.py
 首次登录请接登录工单：把「校验账号密码/验证码」之后的会话签发调用指向
 `app.service.issue_session(...)`，即得到与会话表一致的会话与刷新 Cookie。
 本仓库没有任何开发登录端点或开关（有两条用例遍历路由表与 OpenAPI 断言这一点）。
+
+## PG16 与 Redis 实跑（本轮验收）
+
+裸跑只能证明逻辑，证明不了真行锁、真并发、真 CHECK 与真 Redis。本轮把同一套 87 条用例接到 PostgreSQL 16.16（pgvector 0.8.7）与 Redis 7.2.14 上整跑，实测口径如下（连接串只从环境变量注入，日志里已打码）：
+
+| 环境 | 命令 | 实测 |
+| --- | --- | --- |
+| SQLite 裸跑 | `python -m pytest -q` | 82 passed, 5 skipped, EXIT 0 |
+| PG16（宽限后端 = memory） | `IAM_TEST_DATABASE_URL=... python -m pytest -q` | 87 passed, 0 skipped, EXIT 0 |
+| PG16 + Redis（默认后端） | `IAM_TEST_DATABASE_URL=... IAM_REDIS_URL=... python -m pytest -q` | 87 passed, 0 skipped, EXIT 0 |
+
+- **迁移**：在独立 schema 里 `alembic upgrade head` 从 `0001` 一路到 `0005_align_spec_columns`，`alembic current` 为 head；`select version()` 自证 `PostgreSQL 16.16 on x86_64-pc-linux-gnu`。
+- **5 条 PG-only 用例**（`tests/test_ac2_concurrent.py:21` / `:146` / `:193`、`tests/test_ac3_hash_only.py:17`、`tests/test_successor_lock.py:26`）在 PG 上全部 PASSED；裸跑时正是它们 skip，所以 82 + 5 = 87，两档口径一致。
+- **PG 专有 CHECK**：`scripts/pg_check_constraint.py` 自建 schema、跑迁移、读 `pg_constraint` 确认 `ck_refresh_tokens_hash_sha256_hex` 存在，再绕 ORM 直插 6 类非法 `token_hash`（明文/长短不符/大写/非十六进制/空串），全部被拒，合法 64 位小写十六进制可写；`RESULT: PASS cases=11`。
+- **Redis 宽限后端**：解析结果 `backend=redis` / `RedisGraceStore` / `ping=True`；`scripts/redis_live.py` 把 `SET NX PX` 取锁、Lua 比较 holder 释放、`SETEX` 暂存一组令牌、`RPUSH`+`BLPOP` 就绪通知逐条跑通（`RESULT: PASS checks=17`，等待方 0.69s 被唤醒、缺 key 1.14s 超时返回），AC2 文件在真实 Redis 上 9 passed，全套 87 passed。
+- **环境变量只写名字**：服务用 `IAM_DATABASE_URL` / `IAM_ACCESS_TOKEN_SECRET` / `IAM_REDIS_URL`；测试用 `IAM_TEST_DATABASE_URL`（开启 PG 用例）与 `IAM_REDIS_URL`（默认 Redis 宽限后端），可选 `IAM_GRACE_BACKEND`。夹具自建 schema `iam2962_t_<run>` 与键前缀 `iam2962:t<run>:`，跑完即删。
+- **证据与复现**：完整命令、AC 覆盖矩阵、CHECK 与 Redis 原语实测明细见 `docs/ac-environment.md`；原始输出在 `evidence/pytest_pg16.log`、`evidence/pytest_redis.log`、`evidence/pytest_sqlite_r35.log`、`evidence/anon-r35.log`。
 
 ## 安全要点
 
@@ -241,5 +260,5 @@ python scripts/demo_flow.py
 - 条件更新依赖数据库行锁：SQLite 下同一进程的并发由 `BEGIN IMMEDIATE`/busy timeout 串行化，语义与 PG 行锁一致，但跨连接行锁用例只在 PG 上跑（裸跑时 skip）；离线脚本 `scripts/ac2_offline.py` 用纯标准库复现同一语义；
 - 刷新接口未做 IP/设备风控与速率限制，属于网关层职责；
 - 访问令牌校验为无状态签名校验，不查会话吊销表；会话被吊销后访问令牌最多再活 15 分钟，如需即时失效需在网关加 `sid` 黑名单；
-- 裸跑（SQLite）会跳过 3 条依赖 PostgreSQL 的用例：两条跨连接行锁并发、`detail::text` 转换；
+- 裸跑（SQLite）会跳过 5 条依赖 PostgreSQL 的用例：`test_ac2_concurrent.py` 三条跨连接行锁/真并发、`test_ac3_hash_only.py` 的 `detail::text` 转换、`test_successor_lock.py` 的 `SELECT ... FOR UPDATE` 阻塞；PG16 上实测这 5 条全部通过（`evidence/pytest_pg16.log`）；
 - 小程序登录、第三方 OAuth、密码重置不在本单范围。

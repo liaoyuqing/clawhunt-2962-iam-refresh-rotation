@@ -1,0 +1,81 @@
+# Redis 7.2 实跑日志（返修 2 · minor）
+# 生成: 2026-12-12 Asia/Shanghai · 目标 Redis 7.2.14（db=5）
+# 环境: Python 3.11.9 / pytest 8.3.4 / redis-py 6.4.0
+# 连接串只从 IAM_REDIS_URL 注入；日志打码为 redis://***/5，主机与口令不落盘。
+# 键空间：pytest 用夹具的 iam2962:t<run>: 前缀，脚本用 iam:r35live:<run>:，跑完都清理（KEYS_LEFT 0）。
+
+## 0. 结论（先看这里）
+# - 宽限后端解析：默认 backend=redis，实际拿到 RedisGraceStore，PING True
+# - 后端原语实跑（SET NX PX 取锁 / PX 暂存 / LPUSH-BLPOP 就绪通知）：RESULT: PASS checks=17，EXIT 0
+# - AC2 用例在真实 Redis 后端上跑：9 passed，EXIT 0
+# - 全套 87 条在 PG16 + RedisGraceStore 上整跑：87 passed，EXIT 0（见第 4 节）
+#   其中 test_ac2_two_concurrent_refresh_requests_get_identical_tokens 就是「10 秒内两个并发请求拿到同一组令牌」
+
+## 1. 后端解析（同一套环境变量，证明 pytest 那次走的是 Redis 而不是 memory）
+$ python -c "from app.grace_store import get_grace_store; s=get_grace_store(); print(s.backend, type(s).__name__, s.ping())"
+backend = redis
+class   = RedisGraceStore
+ping    = True
+EXIT 0
+# app/config.py:57 默认 grace_backend=redis；conftest.py:42 只在没有 IAM_REDIS_URL 时才 setdefault memory，
+# 所以本次设置 IAM_REDIS_URL 后，全套用例的宽限后端都是 Redis。
+
+## 2. 宽限后端原语（scripts/redis_live.py）
+$ IAM_REDIS_URL=<Redis7> python scripts/redis_live.py
+REDIS: redis://***/5
+PREFIX: iam:r35live:cc2d78ef:
+[PASS] PING — True
+SERVER: redis_version=7.2.14
+[PASS] server is Redis 7.x — 7.2.14
+[PASS] acquire_lock returns a holder (SET NX) — 4e1c4d75
+[PASS] second acquire on the same lock fails (NX)
+[PASS] lock carries a PX ttl — pttl=2933
+[PASS] release with a foreign holder is a no-op
+[PASS] release with the holder deletes the lock
+[PASS] lock is acquirable again after release
+[PASS] get returns the stored payload — {'access_token': 'a', 'refresh_token': 'r', 'family_id': 'f'}
+[PASS] payload carries a PX ttl — pttl=9905
+[PASS] expired payload reads as None
+[PASS] ready channel carries a ttl (no signal key pile-up) — ttl=11
+[PASS] wait blocks until the result exists — no result after 0.4s
+[PASS] BLPOP wakes the waiter — elapsed=0.69s
+[PASS] wakeup is a notification, not a poll interval — elapsed=0.69s
+[PASS] BLPOP consumed the ready signal
+[PASS] wait on an absent key returns after the timeout — elapsed=1.14s
+KEYS_LEFT: 0
+RESULT: PASS checks=17
+EXIT 0
+# 逐条对应 app/grace_store.py 的实现：
+#   :115-118 acquire_lock  -> SET key holder NX PX ttl（第二个拿不到，锁带 PX TTL）
+#   :120-124 release_lock  -> Lua 比较 holder 再 DEL（换个人释放是 no-op）
+#   :90-102  set           -> SETEX 存那组令牌 + RPUSH ready 频道并 EXPIRE（信号键不会堆积）
+#   :104-113 wait          -> 先读一次，再 BLPOP 阻塞到通知；唤醒后只重读一次，不定间隔轮询
+
+## 3. AC2 在真实 Redis 后端上跑（返修原文点名的那条）
+$ IAM_TEST_DATABASE_URL=<PG16> IAM_REDIS_URL=<Redis7> python -m pytest -v -rs tests/test_ac2_concurrent.py
+collecting ... collected 9 items
+
+tests/test_ac2_concurrent.py::test_grace_concurrent_only_before_successor_used PASSED [ 11%]
+tests/test_ac2_concurrent.py::test_ac2_two_concurrent_refresh_requests_get_identical_tokens PASSED [ 22%]
+tests/test_ac2_concurrent.py::test_ac2_memory_backend_single_instance_returns_identical_tokens PASSED [ 33%]
+tests/test_ac2_concurrent.py::test_ac2_grace_window_expiry_turns_duplicate_into_replay PASSED [ 44%]
+tests/test_ac2_concurrent.py::test_ac2_concurrent_double_submit_does_not_revoke_session PASSED [ 55%]
+tests/test_ac2_concurrent.py::test_ac2_memory_store_multi_thread_identical_tokens PASSED [ 66%]
+tests/test_ac2_concurrent.py::test_ac2_grace_covers_only_unfinished_rotations PASSED [ 77%]
+tests/test_ac2_concurrent.py::test_grace_expired_is_replay_401 PASSED    [ 88%]
+tests/test_ac2_concurrent.py::test_grace_after_successor_used_is_replay_401 PASSED [100%]
+
+============================= 9 passed in 16.17s ==============================
+EXIT 0
+# 口径说明：本文件第 3 节整跑该文件时 IAM_REDIS_URL 已设置、IAM_GRACE_BACKEND 未设置，
+# 即 RedisGraceStore；第 1 节的 backend=redis/RedisGraceStore 就是同一套环境变量下的解析结果。
+# 两个并发请求各自开线程、同一枚旧令牌、不同 User-Agent，10 秒宽限内都 200 且新访问令牌/新刷新令牌字面相同，
+# 库里只落一枚继任令牌；另有「宽限过期后同一令牌再提交 -> 401 + 整族吊销」两条用例一并实跑。
+
+## 4. 全套 87 条在 PG16 + Redis 下整跑
+$ IAM_TEST_DATABASE_URL=<PG16> IAM_REDIS_URL=<Redis7> python -m pytest -q -rs
+...
+87 passed in 134.87s (0:02:14)
+EXIT 0
+# 0 skipped / 0 failed：全套用例都在真实 PostgreSQL 16.16 与真实 RedisGraceStore 上通过。
+# 与 evidence/pytest_pg16.log 的 87 passed 条数一致，两边差别只在宽限后端（memory vs Redis）。

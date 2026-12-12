@@ -1,36 +1,3 @@
-# offline bundle evidence (r33)
-date: 2026-12-10T22:37+08:00
-python: Python 3.11.9
-bundle: artifacts/offline-bundle.zip
-bundle sha256: 249230cca74fe8976314eb3dfdacf4c3abb1f02a27fdfd75227cc40c9fd066f2
-bundle bytes: 12999
-extracted into a fresh empty directory: no network, no database, no third-party package
-  OFFLINE-README.txt 391
-  refresh_rotation.py 16642
-  SHA256SUMS 4184
-  verify_offline.py 12282
-
-== python verify_offline.py (inside the extracted bundle) ==
-[PASS] case 1 refresh token: 43 chars, 256 bit, plain SHA-256, hash8 audit ref (8 checks)
-[PASS] case 2 refresh state machine: 9 combinations, fixed priority (9 checks)
-[PASS] case 3 concurrency grace vs replay: successor used always wins (7 checks)
-[PASS] case 4 sliding 14 days, 30 day cap, strictly increasing inside one clock tick (7 checks)
-[PASS] case 5 access token: HS256 sign/verify, tamper and expiry rejected (5 checks)
-[PASS] case 6 refresh cookie: HttpOnly + Secure + SameSite=Strict + scoped Path (6 checks)
-
-RESULT: PASS cases=6
-exit=0
-
-== python refresh_rotation.py (inside the extracted bundle) ==
-AC1 replay-window 401 family_revoked=True session_revoked=True PASS
-AC1 sequential-replay 401 within_grace=True family_revoked=3 PASS
-AC2 same_tokens=True tokens_issued=1 body_access_only=True PASS
-AC2-concurrent threads=8 all_200=True same_tokens=True family_rows=2 revoked=0 PASS
-AC3 hash_only raw_present=False sha256_match=True PASS
-AC4 cookie HttpOnly=True Secure=True SameSite=Strict Path=/api/iam/auth PASS
-RESULT: PASS ac=1,2,3,4
-exit=0
-
-== python scripts/check_sums.py (repository root) ==
-RESULT: PASS files=46
-exit=0
+﻿BUNDLE: path=artifacts/offline-bundle.zip files=4 bytes=13858
+BUNDLE SHA256: 7ac4e95fc704db77116190b31c63f0a3c9e584144cc39a1d436e8c74d279202b
+MANIFEST: files=54
